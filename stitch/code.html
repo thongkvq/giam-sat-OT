@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Hệ Thống Giám Sát SCADA (OT)</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<style>
+        .material-symbols-outlined {
+            font-family: 'Material Symbols Outlined';
+            font-weight: normal;
+            font-style: normal;
+            font-size: 24px;
+            line-height: 1;
+            letter-spacing: normal;
+            text-transform: none;
+            display: inline-block;
+            white-space: nowrap;
+            word-wrap: normal;
+            direction: ltr;
+            -webkit-font-feature-settings: 'liga';
+            -webkit-font-smoothing: antialiased;
+        }
+    </style>
+<script id="tailwind-config">tailwind.config = {darkMode: "class", theme: {extend: {colors: {"surface-container-highest": "#2f353b", "outline-variant": "#414754", "on-tertiary": "#472a00", "tertiary-container": "#ca8100", "inverse-surface": "#dee3ea", "surface-bright": "#343a40", "on-tertiary-container": "#3e2400", "primary-fixed-dim": "#adc6ff", "secondary-container": "#00a572", "surface-tint": "#adc6ff", "on-surface": "#dee3ea", primary: "#adc6ff", "on-secondary-fixed": "#002113", "on-primary-container": "#00285c", "surface-dim": "#0e1419", "on-secondary-container": "#00311f", "on-error": "#690005", "surface-variant": "#2f353b", "surface-container": "#1a2026", "on-tertiary-fixed-variant": "#653e00", "secondary-fixed-dim": "#4edea3", error: "#ffb4ab", outline: "#8b91a0", "error-container": "#93000a", "on-surface-variant": "#c0c6d6", "tertiary-fixed": "#ffddb8", "inverse-on-surface": "#2b3137", "surface-container-lowest": "#090f14", "on-secondary": "#003824", "primary-container": "#4b8eff", "on-primary-fixed-variant": "#004493", "surface-container-low": "#161c22", "on-primary-fixed": "#001a41", "secondary-fixed": "#6ffbbe", "primary-fixed": "#d8e2ff", "surface-container-high": "#252b30", surface: "#0e1419", "tertiary-fixed-dim": "#ffb95f", tertiary: "#ffb95f", "on-background": "#dee3ea", "on-secondary-fixed-variant": "#005236", background: "#0e1419", "inverse-primary": "#005bc1", "on-primary": "#002e69", "on-error-container": "#ffdad6", secondary: "#4edea3", "on-tertiary-fixed": "#2a1700"}, borderRadius: {DEFAULT: "0.5rem", lg: "1rem", xl: "1.5rem", full: "9999px"}, spacing: {}, fontFamily: {headline: ["Inter"], body: ["Inter"], label: ["Inter"], display: "Inter"}}}};</script>
+</head>
+<body class="bg-surface text-on-surface font-body min-h-screen flex overflow-hidden">
+<!-- Main Content Wrapper -->
+<div class="flex-1 flex flex-col h-screen overflow-hidden">
+<!-- Top Header -->
+<header class="h-16 px-6 bg-surface-container-low border-b border-outline-variant/15 flex items-center justify-between sticky top-0 z-30 shrink-0">
+<div class="flex items-center gap-4">
+<h2 class="text-xl font-bold text-on-surface tracking-tight">Hệ Thống Giám Sát SCADA (OT)</h2>
+<span class="bg-secondary-container/20 text-secondary text-xs px-2 py-0.5 rounded font-medium border border-secondary/30 flex items-center gap-1">
+<span class="w-2 h-2 rounded-full bg-secondary animate-pulse"></span>
+                    Live
+                </span>
+</div>
+<div class="flex items-center gap-3">
+<button class="px-3 py-1.5 bg-surface-container border border-outline-variant/30 rounded text-xs font-medium text-on-surface hover:bg-surface-container-highest transition-colors flex items-center gap-2">
+<span class="material-symbols-outlined text-sm">download</span>
+                    Xuất Excel
+                </button>
+<button class="px-3 py-1.5 bg-surface-container border border-outline-variant/30 rounded text-xs font-medium text-on-surface hover:bg-surface-container-highest transition-colors flex items-center gap-2">
+<span class="material-symbols-outlined text-sm">refresh</span>
+                    Làm mới
+                </button>
+<button class="w-8 h-8 rounded-full bg-surface-container border border-outline-variant/30 flex items-center justify-center text-on-surface-variant hover:text-on-surface transition-colors">
+<span class="material-symbols-outlined text-sm">notifications</span>
+</button>
+<button class="w-8 h-8 rounded-full bg-primary-container text-on-primary-container flex items-center justify-center font-bold text-sm ml-2">
+                    A
+                </button>
+</div>
+</header>
+<!-- Dashboard Content -->
+<main class="flex-1 overflow-auto p-6 flex gap-6">
+<!-- Left/Center Column (Metrics & Table & Map) -->
+<div class="flex-1 flex flex-col gap-6 min-w-0">
+<!-- Status Metrics -->
+<div class="grid grid-cols-4 gap-4 shrink-0">
+<!-- Metric Card 1 -->
+<div class="bg-surface-container rounded-lg p-4 relative overflow-hidden group hover:bg-surface-container-highest transition-colors">
+<div class="absolute left-0 top-0 bottom-0 w-1 bg-primary"></div>
+<p class="text-xs text-on-surface-variant font-medium uppercase tracking-wider mb-1">Tổng hôm nay</p>
+<div class="flex items-baseline gap-2">
+<h3 class="text-3xl font-bold text-primary tracking-tight">1,245</h3>
+<span class="text-xs text-secondary flex items-center">
+<span class="material-symbols-outlined text-[10px]">arrow_upward</span> 12%
+                            </span>
+</div>
+</div>
+<!-- Metric Card 2 -->
+<div class="bg-surface-container rounded-lg p-4 relative overflow-hidden group hover:bg-surface-container-highest transition-colors">
+<div class="absolute left-0 top-0 bottom-0 w-1 bg-error"></div>
+<p class="text-xs text-on-surface-variant font-medium uppercase tracking-wider mb-1">Node Down</p>
+<div class="flex items-baseline gap-2">
+<h3 class="text-3xl font-bold text-error tracking-tight">3</h3>
+<span class="text-xs text-error flex items-center">
+<span class="material-symbols-outlined text-[10px]">arrow_upward</span> 1
+                            </span>
+</div>
+</div>
+<!-- Metric Card 3 -->
+<div class="bg-surface-container rounded-lg p-4 relative overflow-hidden group hover:bg-surface-container-highest transition-colors">
+<div class="absolute left-0 top-0 bottom-0 w-1 bg-tertiary"></div>
+<p class="text-xs text-on-surface-variant font-medium uppercase tracking-wider mb-1">Interface Down</p>
+<div class="flex items-baseline gap-2">
+<h3 class="text-3xl font-bold text-tertiary tracking-tight">7</h3>
+<span class="text-xs text-on-surface-variant flex items-center">
+<span class="material-symbols-outlined text-[10px]">remove</span> 0
+                            </span>
+</div>
+</div>
+<!-- Metric Card 4 -->
+<div class="bg-surface-container rounded-lg p-4 relative overflow-hidden group hover:bg-surface-container-highest transition-colors shadow-[0_0_15px_rgba(255,180,171,0.1)]">
+<div class="absolute left-0 top-0 bottom-0 w-1 bg-error animate-pulse"></div>
+<p class="text-xs text-on-surface-variant font-medium uppercase tracking-wider mb-1">Chưa ACK</p>
+<div class="flex items-baseline gap-2">
+<h3 class="text-3xl font-bold text-error tracking-tight">12</h3>
+</div>
+</div>
+</div>
+<!-- Main Event Log Table -->
+<div class="bg-surface-container rounded-lg flex flex-col flex-1 min-h-0 border border-outline-variant/15">
+<div class="px-4 py-3 border-b border-outline-variant/15 bg-surface-container-high flex justify-between items-center shrink-0 rounded-t-lg">
+<h3 class="text-sm font-semibold text-on-surface">Nhật ký Sự kiện Thời gian thực</h3>
+<div class="flex gap-2">
+<div class="relative">
+<span class="material-symbols-outlined absolute left-2 top-1/2 -translate-y-1/2 text-on-surface-variant text-sm">search</span>
+<input class="bg-surface-container-highest border-none rounded text-xs text-on-surface py-1.5 pl-8 pr-3 w-48 focus:ring-1 focus:ring-primary placeholder-on-surface-variant/50" placeholder="Tìm kiếm node..." type="text"/>
+</div>
+<button class="px-2 py-1.5 bg-surface-container-highest rounded text-on-surface-variant hover:text-on-surface transition-colors flex items-center">
+<span class="material-symbols-outlined text-sm">filter_list</span>
+</button>
+</div>
+</div>
+<div class="flex-1 overflow-auto">
+<table class="w-full text-left border-collapse">
+<thead class="bg-surface-container-low sticky top-0 z-10 shadow-[0_1px_0_rgba(65,71,84,0.15)]">
+<tr>
+<th class="px-4 py-2 text-xs font-medium text-on-surface-variant uppercase tracking-wider w-32">Thời gian</th>
+<th class="px-4 py-2 text-xs font-medium text-on-surface-variant uppercase tracking-wider w-48">Node</th>
+<th class="px-4 py-2 text-xs font-medium text-on-surface-variant uppercase tracking-wider w-32">Loại</th>
+<th class="px-4 py-2 text-xs font-medium text-on-surface-variant uppercase tracking-wider">Nội dung</th>
+<th class="px-4 py-2 text-xs font-medium text-on-surface-variant uppercase tracking-wider w-24 text-right">Hành động</th>
+</tr>
+</thead>
+<tbody class="text-sm divide-y divide-outline-variant/10">
+<!-- Row 1 - Error -->
+<tr class="bg-error-container/10 hover:bg-surface-container-highest transition-colors group">
+<td class="px-4 py-2.5 text-on-surface-variant whitespace-nowrap text-xs font-mono">10:45:22</td>
+<td class="px-4 py-2.5 font-medium text-error">SW-CORE-01</td>
+<td class="px-4 py-2.5">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-error-container text-error border border-error/20">
+                                            NODE DOWN
+                                        </span>
+</td>
+<td class="px-4 py-2.5 text-on-surface truncate max-w-md">Node is not responding to ICMP ping requests.</td>
+<td class="px-4 py-2.5 text-right">
+<button class="px-3 py-1 bg-surface border border-outline-variant/30 rounded text-xs font-medium text-on-surface hover:bg-surface-container-low transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100">
+                                            ACK
+                                        </button>
+</td>
+</tr>
+<!-- Row 2 - Warning -->
+<tr class="hover:bg-surface-container-highest transition-colors group">
+<td class="px-4 py-2.5 text-on-surface-variant whitespace-nowrap text-xs font-mono">10:42:15</td>
+<td class="px-4 py-2.5 font-medium text-tertiary">RT-EDGE-04</td>
+<td class="px-4 py-2.5">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-tertiary-container/30 text-tertiary border border-tertiary/20">
+                                            INTF DOWN
+                                        </span>
+</td>
+<td class="px-4 py-2.5 text-on-surface truncate max-w-md">Interface GigabitEthernet0/1 link status is down.</td>
+<td class="px-4 py-2.5 text-right">
+<button class="px-3 py-1 bg-surface border border-outline-variant/30 rounded text-xs font-medium text-on-surface hover:bg-surface-container-low transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100">
+                                            ACK
+                                        </button>
+</td>
+</tr>
+<!-- Row 3 - Normal/Up -->
+<tr class="hover:bg-surface-container-highest transition-colors group">
+<td class="px-4 py-2.5 text-on-surface-variant whitespace-nowrap text-xs font-mono">10:38:01</td>
+<td class="px-4 py-2.5 font-medium text-on-surface">SW-DIST-02</td>
+<td class="px-4 py-2.5">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-secondary-container/20 text-secondary border border-secondary/20">
+                                            NODE UP
+                                        </span>
+</td>
+<td class="px-4 py-2.5 text-on-surface truncate max-w-md">Node has recovered and is responding to polling.</td>
+<td class="px-4 py-2.5 text-right">
+<span class="text-xs text-on-surface-variant italic">System ACK</span>
+</td>
+</tr>
+<!-- Row 4 - Normal/Up -->
+<tr class="hover:bg-surface-container-highest transition-colors group">
+<td class="px-4 py-2.5 text-on-surface-variant whitespace-nowrap text-xs font-mono">10:30:44</td>
+<td class="px-4 py-2.5 font-medium text-on-surface">FW-MAIN-01</td>
+<td class="px-4 py-2.5">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-secondary-container/20 text-secondary border border-secondary/20">
+                                            INTF UP
+                                        </span>
+</td>
+<td class="px-4 py-2.5 text-on-surface truncate max-w-md">Interface eth0 link status is up.</td>
+<td class="px-4 py-2.5 text-right">
+<span class="text-xs text-on-surface-variant italic">System ACK</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="px-4 py-2 border-t border-outline-variant/15 bg-surface-container-high rounded-b-lg flex justify-between items-center text-xs text-on-surface-variant shrink-0">
+<span>Hiển thị 1-4 trên 1,245 sự kiện</span>
+<div class="flex gap-1">
+<button class="w-6 h-6 rounded bg-surface-container border border-outline-variant/30 flex items-center justify-center hover:bg-surface-container-highest disabled:opacity-50"><span class="material-symbols-outlined text-[14px]">chevron_left</span></button>
+<button class="w-6 h-6 rounded bg-surface-container border border-outline-variant/30 flex items-center justify-center hover:bg-surface-container-highest"><span class="material-symbols-outlined text-[14px]">chevron_right</span></button>
+</div>
+</div>
+</div>
+</div>
+<!-- Right Panel (Configuration & Tests) -->
+<aside class="w-96 shrink-0 flex flex-col gap-4">
+<!-- Network Map Visualization -->
+<div class="bg-surface-container rounded-lg border border-outline-variant/15 flex flex-col min-h-[300px] shrink-0">
+<div class="px-4 py-3 border-b border-outline-variant/15 bg-surface-container-high flex justify-between items-center shrink-0 rounded-t-lg">
+<h3 class="text-sm font-semibold text-on-surface">Network Map Preview</h3>
+<div class="flex gap-2">
+<button class="px-2 py-1.5 bg-surface-container-highest rounded text-on-surface-variant hover:text-on-surface transition-colors flex items-center">
+<span class="material-symbols-outlined text-sm">fullscreen</span>
+</button>
+</div>
+</div>
+<div class="flex-1 bg-surface-container-lowest rounded-b-lg relative overflow-hidden flex items-center justify-center py-6">
+<div class="absolute inset-0 opacity-10" style="background-image: radial-gradient(circle at 2px 2px, white 1px, transparent 0); background-size: 32px 32px;"></div>
+<div class="relative z-10 flex items-center gap-8">
+<div class="flex flex-col items-center gap-2">
+<div class="w-14 h-14 rounded-full bg-primary-container border-2 border-primary flex items-center justify-center text-on-primary-container shadow-lg">
+<span class="material-symbols-outlined text-2xl">dns</span>
+</div>
+<span class="text-xs font-medium text-on-surface-variant">CORE-01</span>
+</div>
+<div class="h-1 w-16 bg-primary relative">
+<div class="absolute w-2 h-2 rounded-full bg-primary -left-1 top-1/2 -translate-y-1/2"></div>
+<div class="absolute w-2 h-2 rounded-full bg-primary -right-1 top-1/2 -translate-y-1/2"></div>
+<div class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 px-1 py-0.5 bg-surface-container text-[9px] text-primary border border-primary/30 rounded-full font-mono">10Gbps</div>
+</div>
+<div class="flex flex-col gap-6">
+<div class="flex items-center gap-2">
+<div class="h-1 w-8 bg-outline-variant relative"></div>
+<div class="flex flex-col items-center gap-2">
+<div class="w-10 h-10 rounded-full bg-surface-container-high border-2 border-outline-variant flex items-center justify-center text-on-surface">
+<span class="material-symbols-outlined text-sm">router</span>
+</div>
+<span class="text-[10px] text-on-surface-variant">DIST-01</span>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<div class="h-1 w-8 bg-error relative animate-pulse"></div>
+<div class="flex flex-col items-center gap-2">
+<div class="w-10 h-10 rounded-full bg-error-container border-2 border-error flex items-center justify-center text-error animate-pulse shadow-[0_0_15px_rgba(255,180,171,0.2)]">
+<span class="material-symbols-outlined text-sm">warning</span>
+</div>
+<span class="text-[10px] text-error font-medium">SW-CORE-01</span>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<div class="h-1 w-8 bg-outline-variant relative"></div>
+<div class="flex flex-col items-center gap-2">
+<div class="w-10 h-10 rounded-full bg-surface-container-high border-2 border-outline-variant flex items-center justify-center text-on-surface">
+<span class="material-symbols-outlined text-sm">switch</span>
+</div>
+<span class="text-[10px] text-on-surface-variant">EDGE-02</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="bg-surface-container rounded-lg border border-outline-variant/15 overflow-hidden flex flex-col flex-1 min-h-0">
+<div class="px-4 py-3 bg-surface-container-high border-b border-outline-variant/15 flex items-center gap-2 shrink-0">
+<span class="material-symbols-outlined text-sm text-on-surface-variant">settings</span>
+<h3 class="text-sm font-semibold text-on-surface">Cấu hình &amp; Kết nối</h3>
+</div>
+<div class="p-4 flex flex-col gap-6 overflow-auto">
+<!-- Audio Settings -->
+<section>
+<h4 class="text-xs font-bold text-on-surface-variant uppercase tracking-wider mb-3">Âm thanh</h4>
+<div class="space-y-4">
+<div>
+<div class="flex justify-between items-center mb-1">
+<label class="text-xs text-on-surface">Âm lượng tổng</label>
+<span class="text-xs text-primary font-mono">80%</span>
+</div>
+<input class="w-full h-1 bg-surface-container-highest rounded-lg appearance-none cursor-pointer accent-primary" max="100" min="0" type="range" value="80"/>
+</div>
+<div class="flex items-center justify-between">
+<label class="text-xs text-on-surface">Đọc TTS (Text-to-Speech)</label>
+<label class="relative inline-flex items-center cursor-pointer">
+<input checked="" class="sr-only peer" type="checkbox" value=""/>
+<div class="w-9 h-5 bg-surface-container-highest peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary"></div>
+</label>
+</div>
+<div>
+<label class="text-xs text-on-surface block mb-1">Tốc độ đọc</label>
+<select class="w-full bg-surface-container-highest border-none rounded text-xs text-on-surface py-1.5 focus:ring-1 focus:ring-primary">
+<option value="0.8">Chậm (0.8x)</option>
+<option selected="" value="1.0">Bình thường (1.0x)</option>
+<option value="1.2">Nhanh (1.2x)</option>
+</select>
+</div>
+</div>
+</section>
+<hr class="border-outline-variant/15"/>
+<!-- Test Actions -->
+<section>
+<h4 class="text-xs font-bold text-on-surface-variant uppercase tracking-wider mb-3">Kiểm tra Hệ thống</h4>
+<div class="grid grid-cols-2 gap-2">
+<button class="px-2 py-2 bg-surface border border-outline-variant/20 rounded text-[11px] font-medium text-on-surface hover:bg-error/10 hover:border-error/30 hover:text-error transition-all text-left truncate flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px]">volume_up</span>
+                                    Test Voice (Node Down)
+                                </button>
+<button class="px-2 py-2 bg-surface border border-outline-variant/20 rounded text-[11px] font-medium text-on-surface hover:bg-error/10 hover:border-error/30 hover:text-error transition-all text-left truncate flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px]">campaign</span>
+                                    Test Siren
+                                </button>
+<button class="px-2 py-2 bg-surface border border-outline-variant/20 rounded text-[11px] font-medium text-on-surface hover:bg-tertiary/10 hover:border-tertiary/30 hover:text-tertiary transition-all text-left truncate flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px]">notifications_active</span>
+                                    Test Beep (Interface)
+                                </button>
+<button class="px-2 py-2 bg-surface border border-outline-variant/20 rounded text-[11px] font-medium text-on-surface hover:bg-secondary/10 hover:border-secondary/30 hover:text-secondary transition-all text-left truncate flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px]">check_circle</span>
+                                    Test Up Chime
+                                </button>
+</div>
+<button class="w-full mt-2 px-3 py-2 bg-error-container/20 border border-error/30 text-error rounded text-xs font-bold uppercase tracking-wider hover:bg-error-container hover:text-on-error-container transition-colors flex items-center justify-center gap-2">
+<span class="material-symbols-outlined text-sm">bug_report</span>
+                                Giả lập sự cố
+                            </button>
+</section>
+<hr class="border-outline-variant/15"/>
+<!-- Connection Settings -->
+<section>
+<h4 class="text-xs font-bold text-on-surface-variant uppercase tracking-wider mb-3">Kết nối SolarWinds</h4>
+<div class="space-y-3">
+<div>
+<label class="text-xs text-on-surface block mb-1">API URL</label>
+<input class="w-full bg-surface-container-highest border-none rounded text-xs text-on-surface py-1.5 focus:ring-1 focus:ring-primary font-mono" readonly="" type="text" value="https://sw-core.local/api/v3"/>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-xs text-secondary flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                                        Connected
+                                    </span>
+<button class="text-[11px] font-medium text-primary hover:text-primary-fixed transition-colors underline">
+                                        Đổi mật khẩu chủ
+                                    </button>
+</div>
+<div class="mt-4 pt-3 border-t border-outline-variant/10">
+<div class="flex justify-between items-center mb-1">
+<label class="text-xs text-on-surface">Chu kỳ Polling</label>
+<span class="text-xs text-primary font-mono">10s</span>
+</div>
+<input class="w-full h-1 bg-surface-container-highest rounded-lg appearance-none cursor-pointer accent-primary" max="60" min="5" step="5" type="range" value="10"/>
+<div class="flex justify-between text-[10px] text-on-surface-variant mt-1">
+<span>5s</span>
+<span>60s</span>
+</div>
+</div>
+</div>
+</section>
+</div>
+</div>
+</aside>
+</main>
+</div>
+</body></html>

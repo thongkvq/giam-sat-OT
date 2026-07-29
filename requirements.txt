@@ -1,0 +1,9 @@
+customtkinter
+nicegui
+playwright
+python-dotenv
+openpyxl
+PySide6
+cryptography
+pyzipper
+pycdlib

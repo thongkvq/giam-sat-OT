@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+build/
+dist/
+build_env*/
+nuitka_dist*/
+GiamSat_OT/
+GIAMSAT_OT_2.0_DIST/
+portable_build/
+deployment_kit/
+
+# Playwright Browsers (Heavy binaries)
+playwright_browsers/
+
+# Sensitive
+.env*
+!.env.example
+config.key
+*.key
+*.pem
+*.p12
+security/master_password.hash
+security/master.meta
+
+# Logs
+logs/
+*.log
+
+# Temporary
+nuitka-crash-report.xml
+vision_debug_orig.png
+*.rar
+*.zip
+*.iso
