@@ -94,6 +94,7 @@ class VisionMonitor:
         red_threshold: int = _DEFAULT_RED_THRESHOLD,
         min_line_length: int = _DEFAULT_MIN_LINE_LENGTH,
         freeze_scan_threshold: int = _DEFAULT_FREEZE_SCAN_THRESHOLD,
+        recheck_interval_min: int = 180,    # phút — thời gian im lặng trước khi báo lại cùng 1 tuyến
     ):
         self.on_sdh_event   = on_sdh_event
         self.detection_mode = detection_mode
@@ -101,6 +102,8 @@ class VisionMonitor:
         self.red_threshold  = red_threshold
         self.min_line_length = min_line_length
         self.freeze_scan_threshold = max(2, int(freeze_scan_threshold))
+        # Thời gian (phút) im lặng sau khi báo 1 tuyến đứt, trước khi báo lại nếu vẫn còn.
+        self.recheck_interval_min = max(1, int(recheck_interval_min))
         self.freeze_detection_enabled = True
         self.thinness_threshold = 22 # Mặc định cho cáp 10px
 
@@ -131,6 +134,10 @@ class VisionMonitor:
         # Per-cluster cooldown: {(cx, cy): last_triggered_time}
         # Mỗi cụm có cooldown độc lập, không ảnh hưởng nhau
         self._cluster_cooldowns: dict = {}
+        # Các cụm đã được người dùng ACK — im hẳn tới khi tuyến phục hồi (hết đỏ)
+        # hoặc tái phát ở vị trí mới. list[(cx, cy)]
+        self._acked_clusters: list = []
+        self._state_lock = threading.Lock()
 
         # Log path
         if getattr(sys, 'frozen', False):
@@ -178,6 +185,24 @@ class VisionMonitor:
     def set_freeze_scan_threshold(self, value: int):
         """Đổi số lượt quét liên tiếp không đổi để coi ROI bị treo."""
         self.freeze_scan_threshold = max(2, int(value))
+
+    def set_recheck_interval_min(self, minutes: int):
+        """Đổi thời gian (phút) im lặng trước khi báo lại cùng 1 tuyến đứt."""
+        self.recheck_interval_min = max(1, int(minutes))
+        print(f"[Vision] Thời gian báo lại sự cố: {self.recheck_interval_min} phút.")
+
+    def ack_all_active(self):
+        """
+        Xác nhận (ACK) tất cả các cụm sự cố đang hoạt động.
+        Sau khi ACK, các cụm này IM HẲN — không báo lại theo timer nữa,
+        chỉ báo lại khi tuyến phục hồi (hết đỏ) rồi tái phát, hoặc xuất hiện
+        cụm mới ở vị trí khác. Được gọi từ UI khi người dùng nhấn ACK.
+        """
+        with self._state_lock:
+            for key in self._cluster_cooldowns:
+                if key not in self._acked_clusters:
+                    self._acked_clusters.append(key)
+        print(f"[Vision] Đã ACK {len(self._acked_clusters)} cụm — im hẳn tới khi phục hồi/tái phát.")
 
     def set_freeze_detection_enabled(self, enabled: bool):
         """Bật/tắt tính năng phát hiện ROI đứng hình."""
@@ -599,10 +624,16 @@ class VisionMonitor:
         """
         Xử lý kết quả phát hiện theo từng cụm độc lập.
         clusters: list[(cx, cy)] — centroid của mỗi cụm phát hiện được.
-        Mỗi cụm có cooldown 180 phút riêng biệt, không ảnh hưởng nhau.
+
+        Mỗi cụm có cooldown riêng (recheck_interval_min phút, chỉnh được từ UI):
+        sau khi báo 1 tuyến đứt sẽ im lặng đến khi hết cooldown mới báo lại nếu
+        tuyến vẫn còn đỏ.
+
+        Cụm đã được người dùng ACK sẽ IM HẲN — không báo lại theo timer, chỉ báo
+        lại khi tuyến phục hồi (hết đỏ) rồi tái phát.
         """
-        _MATCH_DIST  = 100   # px — khoảng cách tối đa để nhận dạng 2 cụm là cùng 1 tuyến
-        _COOLDOWN    = 10800 # giây — 180 phút
+        _MATCH_DIST = 100   # px — khoảng cách tối đa để nhận dạng 2 cụm là cùng 1 tuyến
+        cooldown_secs = max(1, int(self.recheck_interval_min)) * 60
 
         if clusters:
             self._clear_count       = 0
@@ -610,44 +641,66 @@ class VisionMonitor:
             self._incident_count    = len(clusters)
             now = time.time()
 
-            for (cx, cy) in clusters:
-                # Tìm cụm đã biết gần nhất trong _cluster_cooldowns
-                matched_key  = None
-                min_dist     = float('inf')
-                for key in self._cluster_cooldowns:
-                    kx, ky = key
-                    dist = ((cx - kx) ** 2 + (cy - ky) ** 2) ** 0.5
-                    if dist < _MATCH_DIST and dist < min_dist:
-                        min_dist    = dist
-                        matched_key = key
+            with self._state_lock:
+                for (cx, cy) in clusters:
+                    # Nếu cụm này đã được ACK → im hẳn, chỉ cập nhật vị trí ACK
+                    acked_key = self._match_cluster(cx, cy, self._acked_clusters, _MATCH_DIST)
+                    if acked_key is not None:
+                        # Cập nhật vị trí cụm ACK để bám theo dao động nhỏ của centroid
+                        self._acked_clusters.remove(acked_key)
+                        self._acked_clusters.append((cx, cy))
+                        # Đồng bộ luôn cooldown key (nếu có) để tránh báo lại
+                        cd_key = self._match_cluster(cx, cy, list(self._cluster_cooldowns.keys()), _MATCH_DIST)
+                        if cd_key is not None and cd_key != (cx, cy):
+                            self._cluster_cooldowns[(cx, cy)] = self._cluster_cooldowns.pop(cd_key)
+                        print(f"[Vision] 🔇 Cụm tại ({cx},{cy}) đã ACK — im lặng tới khi phục hồi/tái phát.")
+                        continue
 
-                if matched_key is None:
-                    # ── CỤM MỚI hoàn toàn chưa từng thấy → Báo động ngay ──
-                    self._cluster_cooldowns[(cx, cy)] = now
-                    print(f"[Vision] ⚠️  Cụm MỚI tại ({cx},{cy}) — Kích hoạt báo động!")
-                    self._trigger_down_event(len(clusters))
-                else:
-                    last_t = self._cluster_cooldowns[matched_key]
-                    remaining = _COOLDOWN - (now - last_t)
-                    if remaining <= 0:
-                        # ── Cụm cũ, cooldown ĐÃ HẾT → Báo lại ──
-                        del self._cluster_cooldowns[matched_key]
+                    # Tìm cụm đã biết gần nhất trong _cluster_cooldowns
+                    matched_key = self._match_cluster(cx, cy, list(self._cluster_cooldowns.keys()), _MATCH_DIST)
+
+                    if matched_key is None:
+                        # ── CỤM MỚI hoàn toàn chưa từng thấy → Báo động ngay ──
                         self._cluster_cooldowns[(cx, cy)] = now
-                        print(f"[Vision] ⚠️  Cụm tại ({cx},{cy}) — Cooldown hết, báo lại!")
+                        print(f"[Vision] ⚠️  Cụm MỚI tại ({cx},{cy}) — Kích hoạt báo động!")
                         self._trigger_down_event(len(clusters))
                     else:
-                        # ── Cụm cũ, đang trong cooldown → Im lặng, cập nhật vị trí ──
-                        del self._cluster_cooldowns[matched_key]
-                        self._cluster_cooldowns[(cx, cy)] = last_t
-                        print(f"[Vision] ℹ️  Cụm tại ({cx},{cy}) — Cooldown còn {int(remaining/60)} phút.")
+                        last_t = self._cluster_cooldowns[matched_key]
+                        remaining = cooldown_secs - (now - last_t)
+                        if remaining <= 0:
+                            # ── Cụm cũ, cooldown ĐÃ HẾT → Báo lại ──
+                            del self._cluster_cooldowns[matched_key]
+                            self._cluster_cooldowns[(cx, cy)] = now
+                            print(f"[Vision] ⚠️  Cụm tại ({cx},{cy}) — Cooldown hết, báo lại!")
+                            self._trigger_down_event(len(clusters))
+                        else:
+                            # ── Cụm cũ, đang trong cooldown → Im lặng, cập nhật vị trí ──
+                            del self._cluster_cooldowns[matched_key]
+                            self._cluster_cooldowns[(cx, cy)] = last_t
+                            print(f"[Vision] ℹ️  Cụm tại ({cx},{cy}) — Cooldown còn {int(remaining/60)} phút.")
         else:
             # Không thấy đỏ — cần 3 lần liên tiếp sạch mới đánh dấu bình thường
             self._clear_count += 1
             if self._clear_count >= 3 and self._is_currently_down:
                 self._is_currently_down = False
                 self._incident_count    = 0
-                self._cluster_cooldowns.clear()  # Tất cả cụm đã phục hồi → xóa cooldown
+                with self._state_lock:
+                    self._cluster_cooldowns.clear()  # Tất cả cụm đã phục hồi → xóa cooldown
+                    self._acked_clusters.clear()     # Phục hồi → xóa ACK, tái phát sẽ báo lại
                 print("[Vision] ✅ Tuyến SDH bình thường. Hết cảnh báo.")
+
+    @staticmethod
+    def _match_cluster(cx: int, cy: int, keys: list, match_dist: float):
+        """Tìm key cụm gần nhất trong danh sách keys, trả về None nếu không có cụm nào đủ gần."""
+        matched_key = None
+        min_dist     = float('inf')
+        for key in keys:
+            kx, ky = key
+            dist = ((cx - kx) ** 2 + (cy - ky) ** 2) ** 0.5
+            if dist < match_dist and dist < min_dist:
+                min_dist    = dist
+                matched_key = key
+        return matched_key
 
     def _trigger_down_event(self, line_count: int = 1):
         """Phát sinh event SDH Down và gọi callback."""

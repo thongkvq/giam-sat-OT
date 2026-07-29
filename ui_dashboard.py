@@ -8,6 +8,7 @@ Split-View: SolarWinds Event Log (trái) + Vision SDH Live Thumbnail (phải).
 import customtkinter as ctk
 import os
 import sys
+import threading
 import tkinter as tk
 from tkinter import messagebox
 from datetime import datetime
@@ -114,6 +115,7 @@ class UIScadaMonitor(ctk.CTkFrame):
             on_sdh_event=self._on_new_events,
             detection_mode="opencv",
             poll_interval=5,
+            recheck_interval_min=180,
         )
 
         self._siren_active   = False
@@ -838,6 +840,32 @@ class UIScadaMonitor(ctk.CTkFrame):
         )
         self.sw_freeze_detection.pack(anchor="w", padx=16, pady=(0, 10))
 
+        # ── Thời gian báo lại cùng 1 tuyến đứt (phút) ──
+        ctk.CTkLabel(panel, text="THỜI GIAN BÁO LẠI SỰ CỐ (PHÚT)", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
+        ctk.CTkLabel(
+            panel,
+            text="Sau khi báo 1 tuyến đứt, hệ thống im lặng trong khoảng này rồi mới báo lại nếu tuyến vẫn còn sự cố. Cụm đã ACK sẽ im hẳn tới khi phục hồi/tái phát.",
+            font=(Style.FONT_FAMILY, 10), text_color=Style.TEXT_SUB,
+            wraplength=920, justify="left"
+        ).pack(anchor="w", padx=16, pady=(0, 4))
+        recheck_f = ctk.CTkFrame(panel, fg_color="transparent")
+        recheck_f.pack(fill="x", padx=16, pady=(0, 12))
+        self.ent_recheck_min = ctk.CTkEntry(
+            recheck_f, width=100, height=34, justify="center",
+            font=Style.FONT_BOLD_13, fg_color=Style.SURFACE_CONTAINER,
+            border_color=Style.GLASS_BORDER, text_color=Style.COLOR_PRIMARY,
+        )
+        self.ent_recheck_min.insert(0, "180")
+        self.ent_recheck_min.pack(side="left")
+        self.ent_recheck_min.bind("<Return>", lambda e: self._on_recheck_interval_change())
+        self.ent_recheck_min.bind("<FocusOut>", lambda e: self._on_recheck_interval_change())
+        ctk.CTkLabel(recheck_f, text="phút", font=Style.FONT_BOLD_11, text_color=Style.TEXT_MAIN).pack(side="left", padx=8)
+        ctk.CTkButton(
+            recheck_f, text="ÁP DỤNG", width=90, height=34, corner_radius=8,
+            fg_color=Style.COLOR_PRIMARY, font=Style.FONT_BOLD_11,
+            command=self._on_recheck_interval_change,
+        ).pack(side="left", padx=8)
+
     def _build_filter_settings(self, panel):
         """Inline whitelist / blacklist / keyword filter management."""
         self._neon_section(panel, "BỘ LỌC TRẠM", icon="🎯")
@@ -1109,6 +1137,22 @@ class UIScadaMonitor(ctk.CTkFrame):
         state_text = "BẬT" if enabled else "TẮT"
         print(f"[UI] Phát hiện ROI đứng hình: {state_text}")
 
+    def _on_recheck_interval_change(self):
+        """Áp dụng thời gian báo lại (phút) từ ô nhập vào Vision monitor."""
+        if not hasattr(self, 'ent_recheck_min'):
+            return
+        raw = self.ent_recheck_min.get().strip()
+        try:
+            minutes = max(1, int(float(raw)))
+        except (ValueError, TypeError):
+            minutes = self._vision.recheck_interval_min
+            messagebox.showwarning("Giá trị không hợp lệ", "Vui lòng nhập số phút hợp lệ (số nguyên ≥ 1).")
+        # Đồng bộ lại ô nhập về giá trị đã chuẩn hóa
+        self.ent_recheck_min.delete(0, "end")
+        self.ent_recheck_min.insert(0, str(minutes))
+        self._vision.set_recheck_interval_min(minutes)
+        print(f"[UI] Thời gian báo lại sự cố Vision: {minutes} phút.")
+
     def _on_poll_change(self, val):
         secs = int(float(val))
         for attr in ['lbl_poll_val', 'lbl_poll_val_settings']:
@@ -1233,14 +1277,24 @@ class UIScadaMonitor(ctk.CTkFrame):
         print(f"[UI] Đã cập nhật {len(events)} sự cố mới lên bảng.")
 
     def _play_sound_windows(self, event_type: str, node: str = ""):
-        """Phát âm thanh + giọng nói thông báo thông qua Audio Engine V3."""
+        """Phát âm thanh + giọng nói thông báo thông qua Audio Engine V3.
+
+        Âm thanh được đẩy sang background thread để KHÔNG chặn UI thread —
+        nhờ đó cảnh báo hiển thị lên bảng ĐỒNG THỜI với lúc âm thanh phát ra,
+        thay vì phải chờ MCI mở/phát file xong mới render.
+        """
         try:
             muted = self._audio.is_muted(event_type) if hasattr(self._audio, "is_muted") else False
-            self._audio.trigger(event_type, node=node)
+            # Phát âm thanh song song, không block việc render cảnh báo
+            threading.Thread(
+                target=self._audio.trigger,
+                kwargs={"event_type": event_type, "node": node},
+                daemon=True,
+            ).start()
             if event_type in [TYPE_NODE, TYPE_SDH_DOWN, TYPE_SDH_STUCK] and not muted:
-                self.after(0, self._activate_siren_ui)
+                self._activate_siren_ui()
             elif event_type == TYPE_UP:
-                self.after(0, self._clear_siren_ui)
+                self._clear_siren_ui()
         except Exception as e:
             print(f"[UI] Lỗi gửi tín hiệu âm thanh: {e}")
 
@@ -1411,8 +1465,15 @@ class UIScadaMonitor(ctk.CTkFrame):
     def _ack_event(self, widget, ev):
         self._logger.acknowledge_incident(ev.get("time"), ev.get("node"))
         ev["is_ack"] = True # Persist state in data
-        if ev.get("event_type") in (TYPE_NODE, TYPE_SDH_DOWN, TYPE_SDH_STUCK):
+        etype = ev.get("event_type")
+        if etype in (TYPE_NODE, TYPE_SDH_DOWN, TYPE_SDH_STUCK):
             self._kill_all_alerts()
+        # ACK sự cố SDH → báo Vision im hẳn cụm đang hoạt động (không báo lại theo timer)
+        if etype in (TYPE_SDH_DOWN, TYPE_SDH_STUCK):
+            try:
+                self._vision.ack_all_active()
+            except Exception as e:
+                print(f"[UI] Không thể ACK cụm Vision: {e}")
         self._rebuild_filtered_view()
         self._refresh_stats()
 
@@ -1461,6 +1522,12 @@ class UIScadaMonitor(ctk.CTkFrame):
         for ev in self._incidents:
             ev["is_ack"] = True # Persist state in data
             self._logger.acknowledge_incident(ev.get("time"), ev.get("node"))
+        # ACK toàn bộ cụm Vision đang hoạt động → im hẳn tới khi phục hồi/tái phát
+        if hasattr(self._vision, "ack_all_active"):
+            try:
+                self._vision.ack_all_active()
+            except Exception as e:
+                print(f"[UI] Lỗi ACK cụm Vision: {e}")
         self._kill_all_alerts()
         self._refresh_stats()
 
@@ -1898,6 +1965,11 @@ class UIScadaMonitor(ctk.CTkFrame):
             current_freeze_scans = int(freeze_slider.get()) if freeze_slider else 6
             freeze_enabled_var = getattr(self, '_freeze_detection_var', None)
             current_freeze_enabled = bool(freeze_enabled_var.get()) if freeze_enabled_var else True
+            recheck_entry = getattr(self, 'ent_recheck_min', None)
+            try:
+                current_recheck_min = max(1, int(float(recheck_entry.get()))) if recheck_entry else self._vision.recheck_interval_min
+            except (ValueError, TypeError):
+                current_recheck_min = self._vision.recheck_interval_min
 
             # Ap dung cho Backend truoc khi khoi dong
             self._vision.set_poll_interval(current_poll)
@@ -1905,6 +1977,7 @@ class UIScadaMonitor(ctk.CTkFrame):
             self._vision.set_min_line_length(current_min_len)
             self._vision.set_freeze_scan_threshold(current_freeze_scans)
             self._vision.set_freeze_detection_enabled(current_freeze_enabled)
+            self._vision.set_recheck_interval_min(current_recheck_min)
 
             if self._vision.is_running():
                 self._vision.stop()
