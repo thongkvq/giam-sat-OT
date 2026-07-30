@@ -9,6 +9,7 @@ import os
 import tkinter as tk
 import traceback
 from datetime import datetime
+from app_version import APP_DISPLAY_VERSION, APP_NAME, APP_VERSION
 
 # Đảm bảo terminal hiển thị tiếng Việt chính xác (UTF-8)
 try:
@@ -65,6 +66,10 @@ except ImportError as e:
     ctk = None
 
 def main():
+    if "--version" in sys.argv or "-v" in sys.argv:
+        print(f"{APP_NAME} {APP_VERSION}")
+        return
+
     # 1. Khởi tạo Bảo mật (Master Password)
     try:
         import security.config_crypto as crypto
@@ -134,7 +139,7 @@ def show_error_popup(msg):
 class ScadaApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("Giám sát mạng OT - ĐIỀU HÀNH CƠ SỞ - EVN SPC")
+        self.title(f"Giám sát mạng OT - ĐIỀU HÀNH CƠ SỞ - EVN SPC - {APP_DISPLAY_VERSION}")
         self.geometry("1200x800")
         self.minsize(1000, 700)
         

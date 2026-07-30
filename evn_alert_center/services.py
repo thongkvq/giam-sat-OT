@@ -241,7 +241,25 @@ class EventService:
             writer.writerows(rows)
         return str(path)
 
-    def generate_mock_event(self, source: EventSource | None = None) -> UnifiedEvent:
+    def generate_mock_event(self, source: EventSource | None = None, scenario: str | None = None) -> UnifiedEvent:
+        if scenario:
+            raw = EventFilter.build_test_event(scenario)
+            event_type = raw["event_type"]
+            source = source or EventSource.SOLARWINDS
+            if scenario.startswith("sdh"):
+                source = EventSource.VISION
+            node = raw.get("node", "")
+            message = raw.get("message", EVENT_TYPE_LABELS.get(event_type, event_type))
+            return UnifiedEvent(
+                source=source,
+                severity=self._severity_for(event_type),
+                site=node,
+                node=node,
+                roi=raw.get("roi", "ROI-03" if source == EventSource.VISION else ""),
+                event_type=event_type,
+                message=message,
+            )
+
         source = source or random.choice([EventSource.SOLARWINDS, EventSource.VISION, EventSource.TEST, EventSource.MANUAL])
         if source == EventSource.SOLARWINDS:
             event_type = random.choice([TYPE_NODE, TYPE_INTERFACE, TYPE_UP])

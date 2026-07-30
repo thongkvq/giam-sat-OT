@@ -107,8 +107,8 @@ def dashboard_page():
         service.clear_displayed([e.id for e in current_events()])
         refresh()
 
-    def generate(source: EventSource | None = None):
-        service.add_event(service.generate_mock_event(source))
+    def generate(source: EventSource | None = None, scenario: str | None = None):
+        service.add_event(service.generate_mock_event(source, scenario=scenario))
         refresh()
 
     with ui.column().classes("evn-shell w-full p-5 gap-4"):
@@ -151,9 +151,13 @@ def dashboard_page():
                     """)
                     table_holder["table"].on("ack-row", lambda e: (service.ack_event(e.args), refresh()))
                 with ui.row().classes("gap-2"):
-                    ui.button("Generate mock SolarWinds", on_click=lambda: generate(EventSource.SOLARWINDS)).props("outline")
-                    ui.button("Generate mock Vision SDH", on_click=lambda: generate(EventSource.VISION)).props("outline")
-                    ui.button("Generate emergency", on_click=lambda: generate(EventSource.MANUAL)).props("color=negative unelevated")
+                    ui.button("Neighbor Down", on_click=lambda: generate(EventSource.SOLARWINDS, "neighbor")).props("outline")
+                    ui.button("Interface Down", on_click=lambda: generate(EventSource.SOLARWINDS, "interface_down")).props("outline")
+                    ui.button("Interface Up", on_click=lambda: generate(EventSource.SOLARWINDS, "interface_up")).props("outline")
+                    ui.button("Node Down", on_click=lambda: generate(EventSource.SOLARWINDS, "node_down")).props("outline")
+                    ui.button("Node Up", on_click=lambda: generate(EventSource.SOLARWINDS, "node_up")).props("outline")
+                    ui.button("SDH Down", on_click=lambda: generate(EventSource.VISION, "sdh_down")).props("outline")
+                    ui.button("SDH Stuck", on_click=lambda: generate(EventSource.VISION, "sdh_stuck")).props("outline")
     rebuild_kpis()
     refresh()
     ui.timer(5.0, lambda: None if service.live_paused else refresh())
@@ -246,8 +250,17 @@ def audio_settings():
 
 def test_tools():
     with ui.card().classes("glass-card w-full p-5"):
-        for label, source in [("Generate mock emergency alarm", EventSource.MANUAL), ("Generate mock SolarWinds event", EventSource.SOLARWINDS), ("Generate mock Vision SDH event", EventSource.VISION)]:
-            ui.button(label, on_click=lambda s=source: service.add_event(service.generate_mock_event(s))).props("outline").classes("mr-2")
+        for label, source, scenario in [
+            ("Neighbor Down", EventSource.SOLARWINDS, "neighbor"),
+            ("Interface Down", EventSource.SOLARWINDS, "interface_down"),
+            ("Interface Up", EventSource.SOLARWINDS, "interface_up"),
+            ("Node Down", EventSource.SOLARWINDS, "node_down"),
+            ("Node Up", EventSource.SOLARWINDS, "node_up"),
+            ("SDH Down", EventSource.VISION, "sdh_down"),
+            ("SDH Stuck", EventSource.VISION, "sdh_stuck"),
+            ("Emergency", EventSource.MANUAL, None),
+        ]:
+            ui.button(label, on_click=lambda s=source, c=scenario: service.add_event(service.generate_mock_event(s, scenario=c))).props("outline").classes("mr-2")
 
 
 def system_logs():

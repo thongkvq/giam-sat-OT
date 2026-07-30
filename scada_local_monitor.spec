@@ -4,21 +4,17 @@
 # ============================================================
 import os
 import sys
+from PyInstaller.utils.hooks import collect_data_files
+
+# PyInstaller chạy spec trong namespace riêng, thư mục dự án không có sẵn trên
+# sys.path -> thêm vào để import được app_version.
+sys.path.insert(0, os.getcwd())
+from app_version import APP_VERSION
 
 sys.setrecursionlimit(5000)
 
-# ---- Duong dan venv (.venv - Python 3.14, KHONG phai Windows Store) ----
-_VENV = os.path.join(os.path.abspath('.'), '.venv', 'Lib', 'site-packages')
-
-ctk_path           = os.path.join(_VENV, 'customtkinter')
-darkdetect_path    = os.path.join(_VENV, 'darkdetect')
-playwright_path    = os.path.join(_VENV, 'playwright')
-cv2_path           = os.path.join(_VENV, 'cv2')
-mss_path           = os.path.join(_VENV, 'mss')
-pyttsx3_path       = os.path.join(_VENV, 'pyttsx3')
-comtypes_path      = os.path.join(_VENV, 'comtypes')
-cryptography_path  = os.path.join(_VENV, 'cryptography')
-PIL_path           = os.path.join(_VENV, 'PIL')
+BUILD_NAME = f'GIAMSAT_OT_{APP_VERSION}'
+optional_datas = [('.env', '.')] if os.path.exists('.env') else []
 
 a = Analysis(
     ['scada_local_monitor.py'],
@@ -29,10 +25,7 @@ a = Analysis(
         ('fonts',  'fonts/'),
         ('assets', 'assets/'),
         ('filters.json', '.'),
-        ('.env',   '.'),
-        # --- Special package data (if needed) ---
-        (ctk_path, 'customtkinter/'), # CustomTkinter needs themes
-    ],
+    ] + optional_datas + collect_data_files('customtkinter'),
     hiddenimports=[
         # Playwright
         'playwright',
@@ -134,7 +127,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='GIAMSAT_OT_2.0',
+    name=BUILD_NAME,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -156,5 +149,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='GIAMSAT_OT_2.0',
+    name=BUILD_NAME,
 )

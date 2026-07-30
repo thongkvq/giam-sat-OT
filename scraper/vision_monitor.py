@@ -58,6 +58,9 @@ except ImportError:
 # ─── Ngưỡng phát hiện OpenCV ──────────────────────────────────────────────────
 _DEFAULT_MIN_LINE_LENGTH = 70
 _MAX_LINE_GAP    = 20
+# Ti le dai/rong toi thieu de coi la TUYEN (loai vien chu nhat icon node,
+# vi vien node gan vuong nen ti le ~1-2, con tuyen thi >= 3).
+_MIN_ELONGATION  = 3.0
 
 # ─── Ngưỡng phát hiện Simple (Pillow) ─────────────────────────────────────────
 # Pixel trung bình được coi là "đỏ" khi: R > threshold_r, G < threshold_g, B < threshold_b
@@ -73,12 +76,23 @@ _MIN_CHANGED_PIXELS = 8
 _FREEZE_SAMPLE_STEP = 8
 
 TYPE_SDH_STUCK = "SDH_STUCK"
+TYPE_UP = "NODE_UP"
+
+
+def _log(message: str):
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        sys.stdout.buffer.write((message + "\n").encode(encoding, errors="backslashreplace"))
+        sys.stdout.flush()
 
 
 def _line_length(coords) -> float:
     """Tính độ dài pixel của một đường HoughLinesP [x1, y1, x2, y2]."""
     x1, y1, x2, y2 = coords
     return ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+
 
 class VisionMonitor:
     """
@@ -94,6 +108,7 @@ class VisionMonitor:
         red_threshold: int = _DEFAULT_RED_THRESHOLD,
         min_line_length: int = _DEFAULT_MIN_LINE_LENGTH,
         freeze_scan_threshold: int = _DEFAULT_FREEZE_SCAN_THRESHOLD,
+        cluster_cooldown_seconds: int = 10800,
     ):
         self.on_sdh_event   = on_sdh_event
         self.detection_mode = detection_mode
@@ -103,6 +118,7 @@ class VisionMonitor:
         self.freeze_scan_threshold = max(2, int(freeze_scan_threshold))
         self.freeze_detection_enabled = True
         self.thinness_threshold = 22 # Mặc định cho cáp 10px
+        self.cluster_cooldown_seconds = max(0, int(cluster_cooldown_seconds))
 
         self._thread: Optional[threading.Thread] = None
         self._is_running  = False
@@ -155,13 +171,13 @@ class VisionMonitor:
             "width":  width,
             "height": height,
         }
-        print(f"[Vision] Vùng giám sát: top={top}, left={left}, w={width}, h={height}")
+        _log(f"[Vision] Vùng giám sát: top={top}, left={left}, w={width}, h={height}")
 
     def set_detection_mode(self, mode: str):
         """Chuyển chế độ phát hiện: 'simple' hoặc 'opencv'."""
         if mode in ("simple", "opencv"):
             self.detection_mode = mode
-            print(f"[Vision] Detection mode: {mode.upper()}")
+            _log(f"[Vision] Detection mode: {mode.upper()}")
 
     def set_poll_interval(self, seconds: int):
         """Đổi tần suất quét (giây)."""
@@ -181,10 +197,20 @@ class VisionMonitor:
 
     def set_freeze_detection_enabled(self, enabled: bool):
         """Bật/tắt tính năng phát hiện ROI đứng hình."""
+        was_stuck = self._is_stuck
         self.freeze_detection_enabled = bool(enabled)
         self._unchanged_scans = 0
         self._is_stuck = False
         self._previous_sample = None
+        if was_stuck and not self.freeze_detection_enabled:
+            self._trigger_recovery_event(
+                "Phần mềm SDH / ROI Vision",
+                "[Vision] Đã tắt giám sát treo ROI; kết thúc cảnh báo đứng hình",
+            )
+
+    def set_cluster_cooldown_seconds(self, seconds: int):
+        """Đổi thời gian cooldown cho từng cụm tuyến đứt."""
+        self.cluster_cooldown_seconds = max(0, int(seconds))
 
     def bind_to_window(self, title_keyword: str) -> tuple[bool, str]:
         """Bind ROI to the client area of a window matched by title keyword."""
@@ -239,15 +265,15 @@ class VisionMonitor:
     def start(self):
         """Khởi động thread giám sát."""
         if self._is_running:
-            print("[Vision] Đã đang chạy, bỏ qua lệnh start.")
+            _log("[Vision] Đã đang chạy, bỏ qua lệnh start.")
             return
         if not self.monitor_region:
             self._last_error = "Chưa thiết lập vùng giám sát"
-            print("[Vision] Chưa thiết lập vùng giám sát!")
+            _log("[Vision] Chưa thiết lập vùng giám sát!")
             return
         if not _MSS_AVAILABLE:
             self._last_error = "Thiếu thư viện mss"
-            print("[Vision] Thiếu thư viện 'mss'. Vui lòng cài: pip install mss")
+            _log("[Vision] Thiếu thư viện 'mss'. Vui lòng cài: pip install mss")
             return
 
         self._stop_event.clear()
@@ -262,11 +288,12 @@ class VisionMonitor:
 
         self._previous_sample   = None
         self._unchanged_scans   = 0
+        self._is_stuck          = False
         self._thread = threading.Thread(
             target=self._run_loop, daemon=True, name="VisionMonitor"
         )
         self._thread.start()
-        print(f"[Vision] Đã khởi động — mode={self.detection_mode}, poll={self.poll_interval}s")
+        _log(f"[Vision] Đã khởi động — mode={self.detection_mode}, poll={self.poll_interval}s")
 
     def stop(self):
         """Dừng thread giám sát."""
@@ -276,7 +303,7 @@ class VisionMonitor:
             try: self._thread.join(timeout=1.0)
             except: pass
         self._thread = None
-        print("[Vision] Đã dừng giám sát SDH.")
+        _log("[Vision] Đã dừng giám sát SDH.")
 
     def is_running(self) -> bool:
         return self._is_running and (self._thread is not None and self._thread.is_alive())
@@ -317,7 +344,7 @@ class VisionMonitor:
                         self._last_error = ""
                     except Exception as e:
                         self._last_error = str(e)
-                        print(f"[Vision] Lỗi phân tích frame: {e}")
+                        _log(f"[Vision] Lỗi phân tích frame: {e}")
 
                 # Chờ đến lần tiếp theo (có thể bị interrupt bởi stop_event)
                 self._stop_event.wait(self.poll_interval)
@@ -358,7 +385,7 @@ class VisionMonitor:
                 # Cho ảnh mới vào
                 self.thumbnail_queue.put_nowait(thumb)
             except Exception as e:
-                print(f"[Vision] Lỗi thumbnail: {e}")
+                _log(f"[Vision] Lỗi thumbnail: {e}")
         else:
             pil_img = None
 
@@ -390,7 +417,7 @@ class VisionMonitor:
             img_np = np.array(screenshot)
             sample = img_np[::_FREEZE_SAMPLE_STEP, ::_FREEZE_SAMPLE_STEP, :3].copy()
         except Exception as e:
-            print(f"[Vision] Không thể lấy mẫu ROI freeze: {e}")
+            _log(f"[Vision] Không thể lấy mẫu ROI freeze: {e}")
             return
 
         if self._previous_sample is None or self._previous_sample.shape != sample.shape:
@@ -406,8 +433,14 @@ class VisionMonitor:
                 self._is_stuck = True
                 self._trigger_stuck_event(self._unchanged_scans)
         else:
+            was_stuck = self._is_stuck
             self._unchanged_scans = 0
             self._is_stuck = False
+            if was_stuck:
+                self._trigger_recovery_event(
+                    "Phần mềm SDH / ROI Vision",
+                    "[Vision] ROI đã thay đổi trở lại; phần mềm SDH không còn đứng hình",
+                )
 
         self._previous_sample = sample
 
@@ -482,13 +515,13 @@ class VisionMonitor:
             is_red = (red_pixels >= 30) and (red_ratio > 0.008)
 
             if is_red:
-                print(f"[Vision/Simple] ⚠️  RED DETECTED: {red_pixels} px ({red_ratio*100:.2f}%)")
+                _log(f"[Vision/Simple] ⚠️  RED DETECTED: {red_pixels} px ({red_ratio*100:.2f}%)")
 
             # Simple mode không xác định được vị trí cụm, dùng (0, 0) làm đại diện
             return [(0, 0)] if is_red else []
 
         except Exception as e:
-            print(f"[Vision/Simple] Lỗi phân tích Numpy: {e}")
+            _log(f"[Vision/Simple] Lỗi phân tích Numpy: {e}")
             return []
 
     def _analyze_opencv(self, screenshot) -> list:
@@ -506,18 +539,23 @@ class VisionMonitor:
             # Hạ S và V xuống 50 để bắt được đỏ sậm (Dark Red) và đỏ nhạt (Pink)
             # Lọc màu đỏ & hồng — dải HSV tập trung vào đỏ tươi/bão hòa cao
             # Tăng S_min và V_min lên 100 để loại bỏ nhiễu từ các vùng đỏ nhạt hoặc tối
-            lower_red_1 = np.array([0,   120, 100])
-            upper_red_1 = np.array([10,  255, 255])
-            lower_red_2 = np.array([160, 120, 100])
+            # Ha S_min/V_min xuong 80 de bat duoc ca duong do MANH (1-2px):
+            # pixel vien cua duong manh thuong nhat/toi hon tam duong.
+            lower_red_1 = np.array([0,   80, 80])
+            upper_red_1 = np.array([12,  255, 255])
+            lower_red_2 = np.array([160, 80, 80])
             upper_red_2 = np.array([180, 255, 255])
 
             mask1 = cv2.inRange(hsv, lower_red_1, upper_red_1)
             mask2 = cv2.inRange(hsv, lower_red_2, upper_red_2)
             mask  = cv2.bitwise_or(mask1, mask2)
 
-            # Khử nhiễu nhẹ
-            kernel = np.ones((2, 2), np.uint8)
-            mask   = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1) 
+            # KHONG dung MORPH_OPEN (co truoc) vi no xoa mat duong do manh 1-2px.
+            # Thay bang MORPH_CLOSE (noi doan dut) + dilate (lam day duong manh)
+            # de Canny/Hough bat duoc.
+            kernel = np.ones((3, 3), np.uint8)
+            mask   = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+            mask   = cv2.dilate(mask, kernel, iterations=1)
             
             # Chụp ảnh ROI debug lần đầu nếu chưa có
             debug_path = os.path.join(self._log_dir, "roi_debug_shot.png")
@@ -528,9 +566,9 @@ class VisionMonitor:
             edges = cv2.Canny(mask, 50, 150, apertureSize=3)
             lines = cv2.HoughLinesP(
                 edges, 1, np.pi / 180,
-                threshold=50,              # Tăng threshold để lọc nhiễu tốt hơn
-                minLineLength=self.min_line_length, 
-                maxLineGap=_MAX_LINE_GAP,      
+                threshold=30,              # Ha xuong 30 de bat duoc tuyen do ngan/manh
+                minLineLength=self.min_line_length,
+                maxLineGap=_MAX_LINE_GAP,
             )
 
             if lines is None:
@@ -547,6 +585,12 @@ class VisionMonitor:
                 x1, y1, x2, y2 = line[0]
                 cv2.line(blank, (x1, y1), (x2, y2), 255, 10) # Vẽ dày để nối các đoạn gần nhau
 
+            # Noi cac doan cua CUNG MOT tuyen: tuyen la duong thang (hoi cong
+            # o 2 dau) nen Hough co the tach thanh vai doan noi tiep. Close vua
+            # phai de gop lai thanh 1 contour, khong gop lan 2 tuyen khac nhau.
+            merge_kernel = np.ones((15, 15), np.uint8)
+            blank = cv2.morphologyEx(blank, cv2.MORPH_CLOSE, merge_kernel, iterations=1)
+
             contours, _ = cv2.findContours(blank, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             
             valid_contours = []
@@ -558,9 +602,22 @@ class VisionMonitor:
                 rect = cv2.minAreaRect(c)
                 (w_r, h_r) = rect[1]
                 max_dim = max(w_r, h_r)
-                if max_dim > 0 and (area / max_dim) < self.thinness_threshold: # Cho phép sai số độ dày
-                    if area > 50: # Bỏ qua các đốm nhỏ
-                        valid_contours.append(c)
+                min_dim = min(w_r, h_r)
+                if max_dim <= 0 or area <= 50:
+                    continue
+                # Loai cac canh/khung cua icon node: duong vien icon cung mau do
+                # co the bi Hough bat thanh "tuyen" rieng, nhung chieu dai bbox
+                # thuong ngan hon nguong tuyen that.
+                if max_dim < self.min_line_length:
+                    continue
+                # Loai vien chu nhat cua icon node (2 dau tuyen cung mau do):
+                # vien node gan vuong, con TUYEN thi thuon dai. Chi giu vat the
+                # co ti le dai/rong du lon.
+                elongation = (max_dim / min_dim) if min_dim > 0 else 999.0
+                if elongation < _MIN_ELONGATION:
+                    continue
+                if (area / max_dim) < self.thinness_threshold: # Cho phép sai số độ dày
+                    valid_contours.append(c)
 
             # Tính centroid từng cụm để tracking per-cluster
             centroids = []
@@ -575,7 +632,7 @@ class VisionMonitor:
                 centroids.append((cx, cy))
 
             if centroids:
-                print(f"[Vision/OpenCV] Phát hiện {len(centroids)} cụm tuyến đứt tại: {centroids}")
+                _log(f"[Vision/OpenCV] Phát hiện {len(centroids)} cụm tuyến đứt tại: {centroids}")
                 # Lưu ảnh debug mỗi khi danh sách cụm thay đổi
                 if len(centroids) != self._incident_count:
                     debug_img = img_bgr.copy()
@@ -588,7 +645,7 @@ class VisionMonitor:
             return centroids
 
         except Exception as e:
-            print(f"[Vision/OpenCV] Lỗi phân tích: {e}")
+            _log(f"[Vision/OpenCV] Lỗi phân tích: {e}")
             return []
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -599,47 +656,49 @@ class VisionMonitor:
         """
         Xử lý kết quả phát hiện theo từng cụm độc lập.
         clusters: list[(cx, cy)] — centroid của mỗi cụm phát hiện được.
-        Mỗi cụm có cooldown 180 phút riêng biệt, không ảnh hưởng nhau.
+        Mỗi cụm có cooldown riêng và được gỡ ngay khi cụm đó biến mất.
         """
         _MATCH_DIST  = 100   # px — khoảng cách tối đa để nhận dạng 2 cụm là cùng 1 tuyến
-        _COOLDOWN    = 10800 # giây — 180 phút
 
         if clusters:
-            self._clear_count       = 0
+            self._clear_count = 0
             self._is_currently_down = True
-            self._incident_count    = len(clusters)
+            self._incident_count = len(clusters)
             now = time.time()
+            remaining_cooldowns = dict(self._cluster_cooldowns)
 
             for (cx, cy) in clusters:
-                # Tìm cụm đã biết gần nhất trong _cluster_cooldowns
-                matched_key  = None
-                min_dist     = float('inf')
-                for key in self._cluster_cooldowns:
+                matched_key = None
+                min_dist = float('inf')
+                for key in remaining_cooldowns:
                     kx, ky = key
                     dist = ((cx - kx) ** 2 + (cy - ky) ** 2) ** 0.5
                     if dist < _MATCH_DIST and dist < min_dist:
-                        min_dist    = dist
+                        min_dist = dist
                         matched_key = key
 
                 if matched_key is None:
-                    # ── CỤM MỚI hoàn toàn chưa từng thấy → Báo động ngay ──
                     self._cluster_cooldowns[(cx, cy)] = now
-                    print(f"[Vision] ⚠️  Cụm MỚI tại ({cx},{cy}) — Kích hoạt báo động!")
+                    _log(f"[Vision] WARNING: New cluster at ({cx},{cy}) - trigger alert!")
+                    self._trigger_down_event(len(clusters))
+                    continue
+
+                last_t = remaining_cooldowns.pop(matched_key)
+                remaining = self.cluster_cooldown_seconds - (now - last_t)
+                if remaining <= 0:
+                    del self._cluster_cooldowns[matched_key]
+                    self._cluster_cooldowns[(cx, cy)] = now
+                    _log(f"[Vision] WARNING: Cluster at ({cx},{cy}) cooldown expired - alert again!")
                     self._trigger_down_event(len(clusters))
                 else:
-                    last_t = self._cluster_cooldowns[matched_key]
-                    remaining = _COOLDOWN - (now - last_t)
-                    if remaining <= 0:
-                        # ── Cụm cũ, cooldown ĐÃ HẾT → Báo lại ──
-                        del self._cluster_cooldowns[matched_key]
-                        self._cluster_cooldowns[(cx, cy)] = now
-                        print(f"[Vision] ⚠️  Cụm tại ({cx},{cy}) — Cooldown hết, báo lại!")
-                        self._trigger_down_event(len(clusters))
-                    else:
-                        # ── Cụm cũ, đang trong cooldown → Im lặng, cập nhật vị trí ──
-                        del self._cluster_cooldowns[matched_key]
-                        self._cluster_cooldowns[(cx, cy)] = last_t
-                        print(f"[Vision] ℹ️  Cụm tại ({cx},{cy}) — Cooldown còn {int(remaining/60)} phút.")
+                    del self._cluster_cooldowns[matched_key]
+                    self._cluster_cooldowns[(cx, cy)] = last_t
+                    _log(f"[Vision] INFO: Cluster at ({cx},{cy}) cooldown remaining {int(max(0, remaining)/60)} minutes.")
+
+            for stale_key in remaining_cooldowns:
+                if stale_key in self._cluster_cooldowns:
+                    del self._cluster_cooldowns[stale_key]
+                    _log(f"[Vision] OK: Cluster {stale_key} recovered - cooldown cleared and monitoring resumed.")
         else:
             # Không thấy đỏ — cần 3 lần liên tiếp sạch mới đánh dấu bình thường
             self._clear_count += 1
@@ -647,11 +706,15 @@ class VisionMonitor:
                 self._is_currently_down = False
                 self._incident_count    = 0
                 self._cluster_cooldowns.clear()  # Tất cả cụm đã phục hồi → xóa cooldown
-                print("[Vision] ✅ Tuyến SDH bình thường. Hết cảnh báo.")
+                _log("[Vision] OK: SDH line recovered. Alert cleared.")
+                self._trigger_recovery_event(
+                    "Tuyến Truyền Dẫn (SDH)",
+                    "[Vision] Tuyến SDH đã trở lại bình thường",
+                )
 
     def _trigger_down_event(self, line_count: int = 1):
         """Phát sinh event SDH Down và gọi callback."""
-        print(f"[Vision] 🔥 PHÁT HIỆN {line_count} TUYẾN ĐỨT TRÊN BẢN ĐỒ!")
+        _log(f"[Vision] ALERT: Detected {line_count} broken line(s) on map!")
         if self.on_sdh_event:
             ev = {
                 "time":       datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
@@ -664,7 +727,7 @@ class VisionMonitor:
 
     def _trigger_stuck_event(self, scan_count: int):
         """Emit event when the ROI looks frozen for too many scans."""
-        print(f"[Vision] ROI không thay đổi suốt {scan_count} lượt quét, nghi treo SDH.")
+        _log(f"[Vision] ROI không thay đổi suốt {scan_count} lượt quét, nghi treo SDH.")
         if self.on_sdh_event:
             ev = {
                 "time":       datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
@@ -672,5 +735,17 @@ class VisionMonitor:
                 "message":    f"[Vision] ROI không đổi trong {scan_count} lượt quét, nghi phần mềm SDH bị treo",
                 "event_type": TYPE_SDH_STUCK,
                 "severity":   "Critical",
+            }
+            self.on_sdh_event([ev])
+
+    def _trigger_recovery_event(self, node: str, message: str):
+        """Phát sinh event phục hồi để UI đóng đúng cảnh báo Vision tương ứng."""
+        if self.on_sdh_event:
+            ev = {
+                "time":       datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+                "node":       node,
+                "message":    message,
+                "event_type": TYPE_UP,
+                "severity":   "Restored",
             }
             self.on_sdh_event([ev])

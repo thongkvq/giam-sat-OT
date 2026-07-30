@@ -8,6 +8,7 @@ WHITELIST  : Phải có "Down" VÀ thuộc Interface hoặc Node Down
 """
 
 import re
+from datetime import datetime
 from typing import Optional
 
 # ─── Kiểu sự cố sau lọc ───────────────────────────────────────────────────────
@@ -20,7 +21,10 @@ TYPE_IGNORED    = None          # bị blacklist / không khớp
 # Đã gỡ bỏ BLACKLIST vlan theo yêu cầu của user để tránh sót sự cố
 
 _INTERFACE_KEYWORDS = re.compile(
-    r'GigabitEthernet|TenGigabitEthernet|FastEthernet|Access\s*port|Interface|Port|VLAN|Vlan',
+    r'GigabitEthernet|TenGigabitEthernet|FastEthernet|Access\s*port|Interface|Port|VLAN|Vlan|'
+    # Juniper / short interface names seen in SolarWinds: ge-1/1/1.0, xe-0/0/0, et-...
+    r'\b(?:ge|xe|et|fe|ae|reth)-\d+(?:/\d+)+(?:\.\d+)?\b|'
+    r'\b(?:Gi|Te|Fa|Eth|Po)\d+(?:/\d+)*\b',
     re.IGNORECASE
 )
 
@@ -30,8 +34,46 @@ _NODE_KEYWORDS = re.compile(
 )
 
 _UP_KEYWORDS = re.compile(
-    r'Node\s+is\s+Up|Operational\s+Status\s+is\s+Up|was\s+recovered|đã\s+hoạt\s+động\s+trở\s+lại|Up',
+    r'\bNode\b[^\r\n]{0,200}?\bis\s+Up\b|'
+    r'\bis\s+Up\b|'
+    r'\bOperational\s+Status\s+is\s+Up\b|'
+    r'\bwas\s+recovered\b|'
+    r'đã\s+hoạt\s+động\s+trở\s+lại|'
+    # SolarWinds ghi dang "<node> - <interface> . <mo ta> Up" (KHONG co chu
+    # "is"), vi du: "Bc-SW1.spc-scada.com - GigabitEthernet1/0/21 . BC-SW-bak Up".
+    # Bat truong hop message KET THUC bang "Up" de khong bo sot event phuc hoi.
+    r'\bUp\s*$',
     re.IGNORECASE
+)
+
+_NEIGHBOR_EVENT = re.compile(
+    r'\bthe\s+neighbor\b',
+    re.IGNORECASE,
+)
+
+_INTERFACE_NAME_PATTERNS = [
+    re.compile(r'\b(?:Interface|Port)\s+([A-Za-z]+[\w./:-]*)', re.IGNORECASE),
+    re.compile(r'\b(GigabitEthernet[\w./-]+|TenGigabitEthernet[\w./-]+|FastEthernet[\w./-]+|Ethernet[\w./-]+|Eth[\w./-]+|Gi[\w./-]+|Te[\w./-]+|Fa[\w./-]+|Po[\w./-]+|Port-channel[\w./-]+|Vlan\s*\d+|(?:ge|xe|et|fe|ae|reth)-\d+(?:/\d+)+(?:\.\d+)?)\b', re.IGNORECASE),
+]
+
+_NODE_NAME_PATTERNS = [
+    re.compile(r'\bon\s+Node\s+([^,;]+)', re.IGNORECASE),
+    re.compile(r'\bNode\s+([^,;]+?)\s+is\s+(?:Down|Up)\b', re.IGNORECASE),
+]
+
+# SolarWinds inserts the node name between "Node" and "is Down", for example
+# "Node CORE-SW-01 is Down".  Checking only the literal phrase "node is down"
+# incorrectly classifies that event as a generic/interface Down event.
+_NODE_DOWN_MESSAGE = re.compile(
+    r"\bnode\b[^\r\n]{0,200}?\bis\s+down\b|\bnode\b[^\r\n]{0,200}?\bdown\b",
+    re.IGNORECASE,
+)
+
+# SolarWinds ping-timeout wording, e.g. "CORE-SW-01 has stopped responding
+# (Request Timed Out)".  This has no "down" keyword so it needs its own rule.
+_NODE_TIMEOUT_MESSAGE = re.compile(
+    r"has\s+stopped\s+responding\s*\(\s*Request\s+Timed\s+Out\s*\)",
+    re.IGNORECASE,
 )
 
 # ─── Public API ───────────────────────────────────────────────────────────────
@@ -58,18 +100,124 @@ class EventFilter:
         if _UP_KEYWORDS.search(message) and "down" not in message.lower():
             return TYPE_UP
 
-        # 2. Kiểm tra sập trạm (NODE_DOWN) — Ưu tiên cao nhất cho sập toàn trạm
-        # Mở rộng: chỉ cần có dấu hiệu sập thiết bị chính
-        is_node_down = any(k in message.lower() for k in ["node down", "node is down", "connectivity", "unreachable"])
+        msg_lower = message.lower()
+        has_down = bool(re.search(r"\bdown\b", message, re.IGNORECASE))
+
+        # 2. Bắt rộng các cảnh báo Down. Không lọc quá chặt ở đây vì user đã có
+        #    bộ lọc riêng (whitelist/blacklist/keyword) để chặn sau; mục tiêu là
+        #    tránh bỏ sót event quan trọng.
+        if has_down:
+            if _INTERFACE_KEYWORDS.search(message):
+                return TYPE_INTERFACE
+            return TYPE_NODE
+
+        # 3. Node timeout / mất kết nối không nhất thiết có chữ "down".
+        is_node_down = (
+            bool(_NODE_TIMEOUT_MESSAGE.search(message))
+            or any(k in msg_lower for k in ["lost connectivity", "unreachable", "stopped responding"])
+        )
         if is_node_down:
             return TYPE_NODE
 
-        # 3. Mặc định: Nếu có từ "down" (không phân biệt hoa thường) thì báo cáo hết là Interface
-        # User sẽ dùng Blacklist để tự lọc sau.
-        if "down" in message.lower():
-            return TYPE_INTERFACE
-
         return None
+
+    @staticmethod
+    def is_neighbor_event(message: str) -> bool:
+        return bool(message and _NEIGHBOR_EVENT.search(message))
+
+    @staticmethod
+    def extract_interface_name(message: str) -> str:
+        if not message:
+            return ""
+        for pattern in _INTERFACE_NAME_PATTERNS:
+            match = pattern.search(message)
+            if match:
+                return re.sub(r'\s+', ' ', match.group(1)).strip(" .,:;[]()")
+        return ""
+
+    @staticmethod
+    def extract_node_name(message: str) -> str:
+        if not message:
+            return ""
+        for pattern in _NODE_NAME_PATTERNS:
+            match = pattern.search(message)
+            if match:
+                return re.sub(r'\s+', ' ', match.group(1)).strip(" .,:;[]()")
+        return ""
+
+    @classmethod
+    def describe_target(cls, event: dict) -> dict:
+        msg = (event.get("message") or event.get("msg") or "").strip()
+        node = (event.get("node") or "").strip()
+        interface_name = cls.extract_interface_name(msg)
+        parsed_node = cls.extract_node_name(msg)
+        base_node = node or parsed_node
+        if interface_name:
+            display_target = f"{base_node} / {interface_name}" if base_node else interface_name
+            target_type = "interface"
+        else:
+            display_target = base_node or "-"
+            target_type = "node"
+        return {
+            "node": base_node,
+            "interface": interface_name,
+            "display_target": display_target,
+            "target_type": target_type,
+            "is_neighbor": cls.is_neighbor_event(msg),
+        }
+
+    @classmethod
+    def build_test_event(cls, scenario: str) -> dict:
+        now = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        scenarios = {
+            "neighbor": {
+                "time": now,
+                "node": "EVN-HCM-CORE-01",
+                "message": "The neighbor 10.10.10.2 on Node EVN-HCM-CORE-01 changed state to Down",
+                "event_type": TYPE_INTERFACE,
+                "display_target": "Neighbor 10.10.10.2",
+                "target_type": "neighbor",
+            },
+            "interface_down": {
+                "time": now,
+                "node": "EVN-HCM-CORE-01",
+                "message": "Interface GigabitEthernet0/1 on Node EVN-HCM-CORE-01 is Down",
+                "event_type": TYPE_INTERFACE,
+            },
+            "interface_up": {
+                "time": now,
+                "node": "EVN-HCM-CORE-01",
+                "message": "Interface GigabitEthernet0/1 on Node EVN-HCM-CORE-01 is Up",
+                "event_type": TYPE_UP,
+            },
+            "node_down": {
+                "time": now,
+                "node": "EVN-HCM-CORE-01",
+                "message": "Node EVN-HCM-CORE-01 is Down",
+                "event_type": TYPE_NODE,
+            },
+            "node_up": {
+                "time": now,
+                "node": "EVN-HCM-CORE-01",
+                "message": "Node EVN-HCM-CORE-01 is Up",
+                "event_type": TYPE_UP,
+            },
+            "sdh_down": {
+                "time": now,
+                "node": "Vision SDH Console",
+                "roi": "ROI-03",
+                "message": "Dangling/falling SDH line detected in ROI",
+                "event_type": "SDH_DOWN",
+            },
+            "sdh_stuck": {
+                "time": now,
+                "node": "Vision SDH Console",
+                "roi": "ROI-03",
+                "message": "ROI image unchanged, possible SDH screen freeze",
+                "event_type": "SDH_STUCK",
+            },
+        }
+        return dict(scenarios.get(scenario, scenarios["node_down"]))
 
     @classmethod
     def filter_events(cls, raw_events: list[dict]) -> list[dict]:
