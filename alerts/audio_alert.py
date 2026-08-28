@@ -19,6 +19,8 @@ import ctypes
 from datetime import datetime
 from typing import Optional
 
+from storage.incident_logger import IncidentLogger
+
 # Import VoiceAlert (không crash nếu pyttsx3 chưa cài)
 try:
     from alerts.voice_alert import VoiceAlert
@@ -58,6 +60,7 @@ class AudioAlert:
         self.sounds_dir = os.path.abspath(sounds_dir if os.path.isabs(sounds_dir) else os.path.join(BASE_PATH, sounds_dir))
 
         self._siren_active = False
+        self._active_critical_alerts = set()
         self._volume       = 1.0
         self._event_volumes = {event_type: 1.0 for event_type in _EVENT_TYPES}
         self._event_muted   = {event_type: False for event_type in _EVENT_TYPES}
@@ -97,15 +100,29 @@ class AudioAlert:
     #   PUBLIC API
     # ──────────────────────────────────────────────────────────
 
-    def trigger(self, event_type: str, node: str = ""):
+    def trigger(self, event_type: str, node: str = "", allow_recovery_sound: bool = True):
         """
         Kích hoạt âm thanh + giọng nói theo loại sự cố.
         node: Tên thiết bị/node bị ảnh hưởng (để giọng nói đọc tên cụ thể).
         """
         muted = self.is_muted(event_type)
+        critical_types = (TYPE_NODE, TYPE_SDH_DOWN, TYPE_SDH_STUCK)
+        normalized_node = IncidentLogger._sanitize_node(node or event_type).casefold()
 
-        # Recovery luôn cắt còi đang hú, kể cả khi âm phục hồi bị mute.
+        if event_type in critical_types:
+            self._active_critical_alerts.add((event_type, normalized_node))
+
         if event_type == TYPE_UP:
+            self._active_critical_alerts = {
+                key for key in self._active_critical_alerts if key[1] != normalized_node
+            }
+            if self._active_critical_alerts or not allow_recovery_sound:
+                self._log(
+                    f"Recovery for {node} received; recovery sound deferred because "
+                    f"{len(self._active_critical_alerts)} engine alert(s) remain or UI reports another active alert."
+                )
+                return
+            # Chỉ cắt còi khi không còn Node/SDH nghiêm trọng nào đang hoạt động.
             self.stop_all_sounds()
 
         # 1. Phát âm thanh (còi/beep) — SND_ASYNC đảm bảo không block
@@ -139,6 +156,7 @@ class AudioAlert:
             self._stop_mp3("alert_mp3")
             with self._lock:
                 self._siren_active = False
+            self._active_critical_alerts.clear()
             self._log("Sounds stopped via Kill Switch.")
         except Exception as e:
             self._log(f"Kill switch audio error: {e}")
@@ -199,6 +217,7 @@ class AudioAlert:
             self._stop_mp3("alert_mp3")
             with self._lock:
                 self._siren_active = False
+            self._active_critical_alerts.clear()
             self._log("All sounds stopped.")
         except Exception as e:
             self._log(f"Error stopping sounds: {e}")

@@ -190,8 +190,14 @@ class NativeAlertCenter(QMainWindow):
         self.addToolBar(Qt.BottomToolBarArea, toolbar)
         for text, func in [
             ("ACK selected", self.ack_selected), ("ACK all displayed", self.ack_all), ("Clear displayed", self.clear_displayed),
-            ("Export CSV", self.export_csv), ("Mock SolarWinds", lambda: self.generate(EventSource.SOLARWINDS)),
-            ("Mock Vision", lambda: self.generate(EventSource.VISION)), ("Emergency", lambda: self.generate(EventSource.MANUAL)),
+            ("Export CSV", self.export_csv), ("Neighbor Down", lambda: self.generate(EventSource.SOLARWINDS, "neighbor")),
+            ("Interface Down", lambda: self.generate(EventSource.SOLARWINDS, "interface_down")),
+            ("Interface Up", lambda: self.generate(EventSource.SOLARWINDS, "interface_up")),
+            ("Node Down", lambda: self.generate(EventSource.SOLARWINDS, "node_down")),
+            ("Node Up", lambda: self.generate(EventSource.SOLARWINDS, "node_up")),
+            ("SDH Down", lambda: self.generate(EventSource.VISION, "sdh_down")),
+            ("SDH Stuck", lambda: self.generate(EventSource.VISION, "sdh_stuck")),
+            ("Emergency", lambda: self.generate(EventSource.MANUAL)),
         ]:
             act = QAction(text, self)
             act.triggered.connect(func)
@@ -371,8 +377,9 @@ class NativeAlertCenter(QMainWindow):
         self.red_threshold = QSlider(Qt.Horizontal); self.red_threshold.setRange(50, 255); self.red_threshold.setValue(140); self.red_threshold.valueChanged.connect(self.service._vision.set_red_threshold)
         self.line_length = QSlider(Qt.Horizontal); self.line_length.setRange(10, 300); self.line_length.setValue(70); self.line_length.valueChanged.connect(self.service._vision.set_min_line_length)
         self.freeze_count = QSpinBox(); self.freeze_count.setRange(2, 60); self.freeze_count.setValue(6); self.freeze_count.valueChanged.connect(self.service._vision.set_freeze_scan_threshold)
+        self.cluster_cooldown = QSpinBox(); self.cluster_cooldown.setRange(0, 240); self.cluster_cooldown.setValue(180); self.cluster_cooldown.valueChanged.connect(lambda v: self.service._vision.set_cluster_cooldown_seconds(v * 60))
         self.freeze_enabled = QCheckBox("Dangling/falling/frozen ROI alarm enabled"); self.freeze_enabled.setChecked(True); self.freeze_enabled.stateChanged.connect(lambda s: self.service._vision.set_freeze_detection_enabled(bool(s)))
-        for label, widget in [("Scan interval", self.vision_interval), ("Image processing mode", self.vision_mode), ("Red threshold", self.red_threshold), ("Detection sensitivity / min line length", self.line_length), ("Consecutive frame count before alert", self.freeze_count)]:
+        for label, widget in [("Scan interval", self.vision_interval), ("Image processing mode", self.vision_mode), ("Red threshold", self.red_threshold), ("Detection sensitivity / min line length", self.line_length), ("Consecutive frame count before alert", self.freeze_count), ("Per-line cooldown (minutes)", self.cluster_cooldown)]:
             self._form_row(lay, label, widget)
         lay.addWidget(self.freeze_enabled)
         roi = QPushButton("ROI configuration entry point"); roi.clicked.connect(lambda: QMessageBox.information(self, "ROI", "Use existing ROI selector/calibration flow here.")); lay.addWidget(roi)
@@ -396,8 +403,17 @@ class NativeAlertCenter(QMainWindow):
         page = QFrame(); page.setObjectName("Card")
         lay = QVBoxLayout(page)
         lay.addWidget(QLabel("Test tools"))
-        for text, source in [("Generate mock emergency alarm", EventSource.MANUAL), ("Generate mock SolarWinds event", EventSource.SOLARWINDS), ("Generate mock Vision SDH event", EventSource.VISION), ("Generate restored event", EventSource.TEST)]:
-            btn = QPushButton(text); btn.clicked.connect(lambda _, s=source: self.generate(s)); lay.addWidget(btn)
+        for text, source, scenario in [
+            ("Neighbor Down", EventSource.SOLARWINDS, "neighbor"),
+            ("Interface Down", EventSource.SOLARWINDS, "interface_down"),
+            ("Interface Up", EventSource.SOLARWINDS, "interface_up"),
+            ("Node Down", EventSource.SOLARWINDS, "node_down"),
+            ("Node Up", EventSource.SOLARWINDS, "node_up"),
+            ("SDH Down", EventSource.VISION, "sdh_down"),
+            ("SDH Stuck", EventSource.VISION, "sdh_stuck"),
+            ("Emergency", EventSource.MANUAL, None),
+        ]:
+            btn = QPushButton(text); btn.clicked.connect(lambda _, s=source, c=scenario: self.generate(s, c)); lay.addWidget(btn)
         for text, func in [("Test gong", lambda: self.service._audio.trigger("NODE_DOWN", "Test")), ("Test bell", lambda: self.service._audio.trigger("INTERFACE_DOWN", "Test")), ("Test beep/restored", lambda: self.service._audio.trigger("NODE_UP", "Test"))]:
             btn = QPushButton(text); btn.clicked.connect(func); lay.addWidget(btn)
         lay.addStretch(1)
@@ -513,9 +529,12 @@ class NativeAlertCenter(QMainWindow):
         path = self.service.export_csv(self.current_events)
         QMessageBox.information(self, "Export CSV", f"Exported to:\n{path}")
 
-    def generate(self, source: EventSource) -> None:
-        self.service.add_event(self.service.generate_mock_event(source))
+    def generate(self, source: EventSource, scenario: str | None = None) -> None:
+        self.service.add_event(self.service.generate_mock_event(source, scenario=scenario))
         self.refresh()
+
+    def generate_neighbor(self) -> None:
+        self.generate(EventSource.SOLARWINDS, "neighbor")
 
     def clear_filters(self) -> None:
         self.search.clear()

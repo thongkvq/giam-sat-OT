@@ -7,3 +7,10 @@ PySide6
 cryptography
 pyzipper
 pycdlib
+Pillow
+numpy
+opencv-python
+mss
+pyttsx3
+pywin32
+comtypes

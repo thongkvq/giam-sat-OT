@@ -11,6 +11,7 @@ GiamSat_OT/
 GIAMSAT_OT_2.0_DIST/
 portable_build/
 deployment_kit/
+SCADA_OFFLINE_EXE/
 
 # Playwright Browsers (Heavy binaries)
 playwright_browsers/

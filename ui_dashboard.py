@@ -8,10 +8,11 @@ Split-View: SolarWinds Event Log (trái) + Vision SDH Live Thumbnail (phải).
 import customtkinter as ctk
 import os
 import sys
-import threading
 import tkinter as tk
+import queue
+import threading
 from tkinter import messagebox
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # SCADA Dashboard
 
@@ -38,7 +39,7 @@ TYPE_SDH_DOWN = "SDH_DOWN"
 TYPE_SDH_STUCK = "SDH_STUCK"
 
 _ALERT_AUDIO_TYPES = (
-    (TYPE_NODE, "SẬP TRẠM / NODE DOWN"),
+    (TYPE_NODE, "MẤT KẾT NỐI TRẠM / NODE DOWN"),
     (TYPE_INTERFACE, "INTERFACE DOWN"),
     (TYPE_SDH_DOWN, "SDH ĐỨT TUYẾN"),
     (TYPE_SDH_STUCK, "SDH TREO ROI"),
@@ -67,6 +68,8 @@ _COLOR_ROW_UP       = ("#ccffdd", "#1a3d2a")
 _COLOR_ROW_SDH      = ("#e1bee7", "#4a148c")
 
 _MAX_DISPLAY_ROWS = 100
+_CRITICAL_EVENT_TYPES = (TYPE_NODE, TYPE_SDH_DOWN, TYPE_SDH_STUCK)
+_PINNED_EVENT_TYPES = _CRITICAL_EVENT_TYPES + (TYPE_INTERFACE,)
 
 # Filter modes
 _FILTER_ALL  = "all"
@@ -119,15 +122,23 @@ class UIScadaMonitor(ctk.CTkFrame):
         )
 
         self._siren_active   = False
+        self._active_critical_alerts = set()
         self._incidents      = []         # tất cả incidents (không filter)
         self._display_rows   = []         # list widget tương ứng hiển thị
+        self._pinned_incidents = {}
+        self._pinned_remove_jobs = {}
+        self._vision_controls_collapsed = True
         self._blink_state    = False
         self._blink_job      = None
         self.overlays        = []         # Danh sách cửa sổ overlay đa màn hình
+        self._event_queue    = queue.Queue()
+        self._status_queue   = queue.Queue()
+        self._neighbor_group_window_seconds = 3
 
         # Control Variables
         self.login_mode_var = ctk.StringVar(value="manual")
         self._voice_var     = ctk.BooleanVar(value=True)
+        self._pin_active_var = ctk.BooleanVar(value=True)
         
         self._filters_path   = os.path.join(exe_dir, "filters.json")
         self._display_filter = _FILTER_ALL
@@ -135,8 +146,10 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._load_filters()
 
         self._build_ui()
+        self._load_recent_incidents()
         self.after(200, self._bind_escape_key)
         self.after(250, self._bind_settings_outside_click)
+        self.after(100, self._drain_external_callbacks)
         # Bắt đầu vòng lặp cập nhật thumbnail
         self.after(1000, self._refresh_thumbnail_loop)
 
@@ -158,7 +171,7 @@ class UIScadaMonitor(ctk.CTkFrame):
 
         # Workspace Header (Title + Controls)
         self.header = ctk.CTkFrame(self.workspace, fg_color="transparent", height=70)
-        self.header.pack(fill="x", padx=40, pady=(6, 5))
+        self.header.pack(fill="x", padx=10, pady=(6, 5))
         self.header.pack_propagate(False)
         
         # Title Group
@@ -179,7 +192,7 @@ class UIScadaMonitor(ctk.CTkFrame):
 
         # ── TOP RIGHT CONTROLS ──
         ctrl_box = ctk.CTkFrame(self.header, fg_color="transparent")
-        ctrl_box.pack(side="right")
+        ctrl_box.pack(side="right", anchor="e", padx=0)
 
         self.btn_toggle = ctk.CTkButton(
             ctrl_box, text="▶ BẮT ĐẦU GIÁM SÁT", height=38, width=160,
@@ -206,16 +219,20 @@ class UIScadaMonitor(ctk.CTkFrame):
                                         font=(Style.FONT_FAMILY, 16, "bold"), command=self._reset_stats)
         self.btn_reset.pack(side="right", padx=(0, 10))
 
+        # Chỉ số cô đọng nằm bên phải, ngay trước cụm điều khiển.
+        self._build_metrics_grid(self.header, compact=True)
+
         # ── CONTENT SCROLL ──
         # Everything else goes inside a scrollable main area if needed, or just a frame
         self.content_area = ctk.CTkFrame(self.workspace, fg_color="transparent")
-        self.content_area.pack(fill="both", expand=True, padx=40, pady=(0, 40))
+        self.content_area.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
         # 1. Main Work Split (Vision/Settings on LEFT, Table on RIGHT)
         self.work_split = ctk.CTkFrame(self.content_area, fg_color="transparent")
         self.work_split.pack(fill="both", expand=True, pady=(10, 0)) # Reduced top pady
-        self.work_split.grid_columnconfigure(0, weight=35) # ROI preview
-        self.work_split.grid_columnconfigure(1, weight=65) # Realtime event log priority
+        # Nhật ký chỉ chiếm khoảng 85% bề ngang cũ để Vision SDH có thêm không gian.
+        self.work_split.grid_columnconfigure(0, weight=55) # Vision SDH
+        self.work_split.grid_columnconfigure(1, weight=45) # Realtime event log
         self.work_split.grid_rowconfigure(0, weight=1)
 
         # Left pane is dedicated to ROI/image monitoring. Settings live in a popup.
@@ -231,9 +248,6 @@ class UIScadaMonitor(ctk.CTkFrame):
         self.table_pane = ctk.CTkFrame(self.work_split, fg_color="transparent")
         self.table_pane.grid(row=0, column=1, sticky="nsew")
         
-        # Build Metrics inside the table pane (Top of Right Column)
-        self._build_metrics_grid(self.table_pane)
-        
         self._build_event_tab(self.table_pane)
         # Hidden by default
 
@@ -248,14 +262,13 @@ class UIScadaMonitor(ctk.CTkFrame):
         bar.pack_propagate(False)
 
         menu_items = [
-            ("Giám sát", "monitor"),
             ("SolarWinds", "solarwinds"),
             ("Âm thanh", "audio"),
             ("Vision", "vision"),
             ("Bộ lọc", "filter"),
             ("Kiểm tra", "test"),
-            ("Nhật ký", "logs"),
         ]
+        self._menu_buttons = {}
         for text, target in menu_items:
             btn = ctk.CTkButton(
                 bar, text=text, height=30, width=86,
@@ -264,10 +277,15 @@ class UIScadaMonitor(ctk.CTkFrame):
                 corner_radius=0, command=lambda t=target: self._handle_menu_click(t)
             )
             btn.pack(side="left", padx=(2, 0), pady=2)
+            self._menu_buttons[target] = btn
 
     def _build_settings_drawer(self, parent):
         """Floating settings dropdown that does not push the main ROI/log layout."""
-        self.settings_drawer = ctk.CTkFrame(parent, fg_color=Style.BG_CARD, corner_radius=0, height=560)
+        # Lớp nền tối riêng + viền accent giúp panel nổi bật hẳn khỏi dashboard.
+        self.settings_drawer = ctk.CTkFrame(
+            parent, fg_color=("#e2e8f0", "#0b0e14"), corner_radius=16,
+            border_color=("#60a5fa", "#2563eb"), border_width=1, height=560,
+        )
         self._build_settings_tab(self.settings_drawer)
 
     def _handle_menu_click(self, target: str):
@@ -280,18 +298,36 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._open_settings_drawer(target)
 
     def _open_settings_drawer(self, tab_key: str):
+        # Giữ drawer cố định khi đổi tab: nội dung dài tự cuộn bên trong,
+        # không làm khung nhảy chiều ngang hoặc chiều cao.
+        drawer_geometry = {
+            "relx": 0.02,
+            "y": 34,
+            "relwidth": 0.50,
+            "relheight": 0.88,
+        }
         if not self.settings_drawer.winfo_ismapped():
-            relwidth = 0.72 if tab_key == "filter" else 0.46
-            self.settings_drawer.place(relx=0.03, y=34, relwidth=relwidth, relheight=0.88)
+            self.settings_drawer.place(**drawer_geometry)
         else:
-            relwidth = 0.72 if tab_key == "filter" else 0.46
-            self.settings_drawer.place_configure(relwidth=relwidth)
+            self.settings_drawer.place_configure(**drawer_geometry)
         self.settings_drawer.lift()
         self._select_settings_tab(tab_key)
+        self._set_active_settings_menu(tab_key)
 
     def _hide_settings_ui(self):
         if hasattr(self, "settings_drawer") and self.settings_drawer.winfo_ismapped():
             self.settings_drawer.place_forget()
+        self._set_active_settings_menu(None)
+
+    def _set_active_settings_menu(self, active_key: str | None):
+        """Hiển thị rõ nút menu đang mở drawer cài đặt tương ứng."""
+        for key, button in getattr(self, "_menu_buttons", {}).items():
+            is_active = key == active_key
+            button.configure(
+                fg_color=Style.SURFACE_CONTAINER_HIGH if is_active else "transparent",
+                border_color=Style.COLOR_PRIMARY if is_active else Style.SURFACE_CONTAINER_LOW,
+                border_width=1 if is_active else 0,
+            )
 
     def _bind_settings_outside_click(self):
         """Close the floating settings drawer when the user clicks outside it."""
@@ -333,19 +369,28 @@ class UIScadaMonitor(ctk.CTkFrame):
             self.btn_theme.configure(text="🌙")
 
     # ──────────────────────────── METRICS GRID ──────────────────────
-    def _build_metrics_grid(self, parent):
+    def _build_metrics_grid(self, parent, compact: bool = False):
         grid = ctk.CTkFrame(parent, fg_color="transparent")
-        grid.pack(fill="x", pady=(0, 6))
+        if compact:
+            grid.pack(side="right", padx=(0, 12), pady=4)
+        else:
+            grid.pack(fill="x", pady=(0, 6))
         
         # 4 cards
-        self.lbl_total = self._make_stat_card(grid, "TỔNG HÔM NAY", "0", Style.COLOR_PRIMARY)
-        self.lbl_node  = self._make_stat_card(grid, "NODE DOWN", "0", Style.COLOR_DANGER)
-        self.lbl_iface = self._make_stat_card(grid, "INTERFACE DOWN", "0", Style.COLOR_WARNING)
-        self.lbl_unack = self._make_stat_card(grid, "CHƯA ACK", "0", Style.COLOR_INFO, is_pulse=True)
+        self.lbl_total = self._make_stat_card(grid, "TỔNG" if compact else "TỔNG HÔM NAY", "0", Style.COLOR_PRIMARY, compact=compact)
+        self.lbl_node  = self._make_stat_card(grid, "NODE", "0", Style.COLOR_DANGER, compact=compact)
+        self.lbl_iface = self._make_stat_card(grid, "INTERFACE", "0", Style.COLOR_WARNING, compact=compact)
+        self.lbl_unack = self._make_stat_card(grid, "CHƯA ACK", "0", Style.COLOR_INFO, is_pulse=True, compact=compact)
 
-    def _make_stat_card(self, parent, title, value, accent_color, is_pulse=False):
-        card = ctk.CTkFrame(parent, fg_color=Style.BG_CARD, corner_radius=12, height=74)
-        card.pack(side="left", fill="x", expand=True, padx=(0, 12) if title != "CHƯA ACK" else 0)
+    def _make_stat_card(self, parent, title, value, accent_color, is_pulse=False, compact: bool = False):
+        card = ctk.CTkFrame(
+            parent, fg_color=Style.BG_CARD, corner_radius=10 if compact else 12,
+            height=34 if compact else 44, width=112 if compact else 0,
+        )
+        card.pack(
+            side="left", fill=None if compact else "x", expand=not compact,
+            padx=(0, 6) if compact else ((0, 12) if title != "CHƯA ACK" else 0),
+        )
         card.pack_propagate(False)
 
         # Left accent bar (4px)
@@ -353,23 +398,13 @@ class UIScadaMonitor(ctk.CTkFrame):
         accent_bar.pack(side="left", fill="y")
 
         content = ctk.CTkFrame(card, fg_color="transparent")
-        content.pack(side="left", fill="both", expand=True, padx=16, pady=8)
+        content.pack(side="left", fill="both", expand=True, padx=8 if compact else 16)
 
-        ctk.CTkLabel(content, text=title, font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w")
-        
-        val_f = ctk.CTkFrame(content, fg_color="transparent")
-        val_f.pack(anchor="w", fill="x", pady=(4, 0))
-        
-        lbl_val = ctk.CTkLabel(val_f, text=value, font=Style.FONT_TITLE_24, text_color=Style.TEXT_MAIN)
-        lbl_val.pack(side="left")
-        
+        # Title bên trái, số liệu neo sát bên phải khung
+        lbl_val = ctk.CTkLabel(content, text=value, font=Style.FONT_BOLD_14 if compact else Style.FONT_TITLE_24, text_color=Style.TEXT_MAIN)
+        lbl_val.pack(side="right")
+        ctk.CTkLabel(content, text=title, font=Style.FONT_MAIN_11, text_color=Style.TEXT_SUB).pack(side="left")
 
-
-        # Progress bar (super thin)
-        progress = ctk.CTkProgressBar(content, height=2, fg_color=Style.PROGRESS_TRACK, progress_color=accent_color)
-        progress.pack(fill="x", pady=(4, 0))
-        progress.set(0.85 if title == "TỔNG HÔM NAY" else 0.4) 
-        
         # Hover interactions
         def on_enter(e):
             card.configure(fg_color=Style.adjust_brightness(Style.BG_CARD, 0.03))
@@ -391,7 +426,7 @@ class UIScadaMonitor(ctk.CTkFrame):
         # ── Header ──
         header = ctk.CTkFrame(main_card, fg_color="transparent")
         header.pack(fill="x", padx=24, pady=(15, 10))
-        ctk.CTkLabel(header, text="GIÁM SÁT THUẬT TOÁN VISION SDH", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(side="left")
+        ctk.CTkLabel(header, text="GIÁM SÁT SDH", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(side="left")
         
         # Indicator Dot
         self.lbl_v_live = ctk.CTkLabel(header, text="⚫ TRỰC TIẾP", font=Style.FONT_BOLD_11, text_color=Style.COLOR_SUCCESS)
@@ -406,10 +441,38 @@ class UIScadaMonitor(ctk.CTkFrame):
         self.lbl_thumbnail.pack(expand=True, fill="both")
 
         # Control Instrument Panel
-        ctrl_f = ctk.CTkFrame(main_card, fg_color="transparent")
-        ctrl_f.pack(fill="x", padx=20, pady=10)
+        ctrl_shell = ctk.CTkFrame(main_card, fg_color="transparent")
+        ctrl_shell.pack(fill="x", padx=20, pady=(8, 10))
 
-        self.btn_roi = ctk.CTkButton(ctrl_f, text="📍 Định vị vùng SDH", height=42, corner_radius=10,
+        controls_row = ctk.CTkFrame(ctrl_shell, fg_color="transparent")
+        controls_row.pack(fill="x")
+
+        controls_head = ctk.CTkButton(
+            controls_row,
+            text="▶ CÀI ĐẶT",
+            width=110,
+            height=34,
+            corner_radius=10,
+            fg_color=Style.SURFACE_CONTAINER_HIGH,
+            font=Style.FONT_BOLD_11,
+            hover_color=Style.adjust_brightness(Style.SURFACE_CONTAINER_HIGH, 0.1),
+            command=self._toggle_vision_controls,
+        )
+        controls_head.pack(side="left", padx=(0, 8))
+        self.btn_vision_controls = controls_head
+
+        self.btn_vision_stop = ctk.CTkButton(
+            controls_row, text="⏹ DỪNG GIÁM SÁT", height=34, corner_radius=10,
+            fg_color=Style.BUTTON_NEUTRAL, font=Style.FONT_BOLD_11,
+            hover_color=Style.COLOR_DANGER,
+            command=self._stop_vision,
+        )
+        self.btn_vision_stop.pack(side="left", fill="x", expand=True)
+
+        self.vision_controls_body = ctk.CTkFrame(ctrl_shell, fg_color="transparent")
+        self.vision_controls_body.pack(fill="x", pady=(10, 0))
+
+        self.btn_roi = ctk.CTkButton(self.vision_controls_body, text="📍 Định vị vùng SDH", height=42, corner_radius=10,
                                     fg_color=Style.COLOR_PRIMARY, font=Style.FONT_BOLD_12,
                                     hover_color=Style.adjust_brightness(Style.COLOR_PRIMARY, 0.1),
                                     command=self._start_vision_overlay)
@@ -417,7 +480,7 @@ class UIScadaMonitor(ctk.CTkFrame):
 
         self._window_title_var = ctk.StringVar(value="Chọn cửa sổ đang chạy...")
         self.cmb_window_titles = ctk.CTkComboBox(
-            ctrl_f,
+            self.vision_controls_body,
             values=["Chọn cửa sổ đang chạy..."],
             variable=self._window_title_var,
             height=32,
@@ -432,7 +495,7 @@ class UIScadaMonitor(ctk.CTkFrame):
         self.cmb_window_titles.pack(fill="x", pady=(0, 8))
 
         self.btn_refresh_windows = ctk.CTkButton(
-            ctrl_f, text="LÀM MỚI DANH SÁCH CỬA SỔ", height=34, corner_radius=10,
+            self.vision_controls_body, text="LÀM MỚI DANH SÁCH CỬA SỔ", height=34, corner_radius=10,
             fg_color=Style.SURFACE_CONTAINER_HIGH, font=Style.FONT_BOLD_11,
             hover_color=Style.adjust_brightness(Style.SURFACE_CONTAINER_HIGH, 0.1),
             command=self._refresh_window_titles
@@ -441,7 +504,7 @@ class UIScadaMonitor(ctk.CTkFrame):
         self.after(400, self._refresh_window_titles)
 
         self.btn_bind_window = ctk.CTkButton(
-            ctrl_f, text="TỰ ĐỘNG NHẬN DIỆN CỬA SỔ", height=38, corner_radius=10,
+            self.vision_controls_body, text="TỰ ĐỘNG NHẬN DIỆN CỬA SỔ", height=38, corner_radius=10,
             fg_color=Style.SURFACE_CONTAINER_HIGH, font=Style.FONT_BOLD_11,
             hover_color=Style.adjust_brightness(Style.SURFACE_CONTAINER_HIGH, 0.1),
             command=self._bind_window_roi
@@ -449,7 +512,7 @@ class UIScadaMonitor(ctk.CTkFrame):
         self.btn_bind_window.pack(fill="x", pady=(0, 10))
 
         self.btn_bind_window_manual = ctk.CTkButton(
-            ctrl_f, text="NHẬN DIỆN CỬA SỔ ĐANG CHỌN", height=38, corner_radius=10,
+            self.vision_controls_body, text="NHẬN DIỆN CỬA SỔ ĐANG CHỌN", height=38, corner_radius=10,
             fg_color=Style.SURFACE_CONTAINER, font=Style.FONT_BOLD_11,
             hover_color=Style.adjust_brightness(Style.SURFACE_CONTAINER, 0.08),
             command=lambda: self._bind_window_roi(prefer_manual=True)
@@ -457,36 +520,68 @@ class UIScadaMonitor(ctk.CTkFrame):
         self.btn_bind_window_manual.pack(fill="x", pady=(0, 10))
 
         # Sensitivity Instrument
-        head_min = ctk.CTkFrame(ctrl_f, fg_color="transparent")
+        head_min = ctk.CTkFrame(self.vision_controls_body, fg_color="transparent")
         head_min.pack(fill="x", padx=5)
         ctk.CTkLabel(head_min, text="ĐỘ NHẠY PHÁT HIỆN", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(side="left")
         self.lbl_min_line = ctk.CTkLabel(head_min, text="70 px", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
         self.lbl_min_line.pack(side="right")
-        
-        self.slider_min_line = ctk.CTkSlider(ctrl_f, from_=10, to=200, number_of_steps=19,
-                                             height=16, progress_color=Style.COLOR_PRIMARY, 
+
+        self.slider_min_line = ctk.CTkSlider(self.vision_controls_body, from_=10, to=200, number_of_steps=19,
+                                             height=16, progress_color=Style.COLOR_PRIMARY,
                                              command=self._on_min_line_change)
         self.slider_min_line.set(70)
         self.slider_min_line.pack(fill="x", pady=(8, 20))
 
-        self.btn_vision_stop = ctk.CTkButton(ctrl_f, text="⏹ DỪNG HỆ THỐNG", height=38, corner_radius=10,
-                                            fg_color=Style.BUTTON_NEUTRAL, font=Style.FONT_BOLD_11,
-                                            hover_color=Style.COLOR_DANGER,
-                                            command=self._stop_vision)
-        self.btn_vision_stop.pack(fill="x")
+        self._set_vision_controls_collapsed(True)
 
         # Status Footer
         self.lbl_vision_status = ctk.CTkLabel(main_card, text="Trạng thái: Đang chờ...", font=Style.FONT_MAIN_11, text_color=Style.TEXT_SUB)
-        self.lbl_vision_status.pack(pady=15)
+        self.lbl_vision_status.pack(pady=(0, 10))
+
+        # Khung pin sự kiện - đặt dưới cùng khung Vision
+        pinned_head = ctk.CTkFrame(main_card, fg_color="transparent")
+        pinned_head.pack(fill="x", padx=20, pady=(0, 6))
+        ctk.CTkLabel(pinned_head, text="SỰ CỐ ĐANG DIỄN RA", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(side="left")
+        self.lbl_pinned_hint = ctk.CTkLabel(pinned_head, text="", font=Style.FONT_MAIN_11, text_color=Style.COLOR_SUCCESS)
+        self.lbl_pinned_hint.pack(side="right")
+
+        self.pinned_panel = ctk.CTkFrame(main_card, fg_color=Style.SURFACE_CONTAINER_LOW, corner_radius=12)
+        self.pinned_panel.pack(fill="x", padx=20, pady=(0, 15))
+        self.pinned_panel.columnconfigure(0, weight=1)
+        self._pinned_empty = ctk.CTkLabel(self.pinned_panel, text="Chưa có sự kiện pin", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB)
+        self._pinned_empty.pack(fill="x", padx=14, pady=12)
+        self._pinned_items_frame = ctk.CTkScrollableFrame(
+            self.pinned_panel,
+            fg_color="transparent",
+            height=170,
+            scrollbar_button_color=Style.SURFACE_CONTAINER_HIGH,
+            scrollbar_button_hover_color=Style.COLOR_PRIMARY,
+        )
+        self._pinned_items_frame.pack(fill="x", padx=8, pady=8)
+        self._pinned_items_frame.pack_forget()
+
+    def _toggle_vision_controls(self):
+        self._set_vision_controls_collapsed(not self._vision_controls_collapsed)
+
+    def _set_vision_controls_collapsed(self, collapsed: bool):
+        self._vision_controls_collapsed = collapsed
+        if collapsed:
+            self.vision_controls_body.pack_forget()
+            self.btn_vision_controls.configure(text="▶ CÀI ĐẶT")
+        else:
+            self.vision_controls_body.pack(fill="x", pady=(10, 0))
+            self.btn_vision_controls.configure(text="▼ CÀI ĐẶT")
 
     def _build_settings_tab(self, parent):
         """Khung cài đặt hệ thống (hoán đổi với Vision) - Giao diện tiếng Việt."""
-        card = ctk.CTkFrame(parent, fg_color=Style.BG_CARD, corner_radius=16)
-        card.pack(fill="both", expand=True)
+        card = ctk.CTkFrame(parent, fg_color=Style.SURFACE_CONTAINER, corner_radius=14)
+        card.pack(fill="both", expand=True, padx=4, pady=4)
 
-        header = ctk.CTkFrame(card, fg_color="transparent")
-        header.pack(fill="x", padx=24, pady=(15, 10))
-        ctk.CTkLabel(header, text="CẤU HÌNH THÔNG SỐ HỆ THỐNG", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(side="left")
+        header = ctk.CTkFrame(card, fg_color=Style.SURFACE_CONTAINER, corner_radius=10, height=38)
+        header.pack(fill="x", padx=14, pady=(14, 8))
+        header.pack_propagate(False)
+        ctk.CTkLabel(header, text="⚙  CẤU HÌNH THÔNG SỐ HỆ THỐNG", font=Style.FONT_BOLD_11,
+                     text_color=Style.TEXT_MAIN).pack(side="left", padx=12, pady=8)
 
         self.settings_tabs = ctk.CTkTabview(
             card,
@@ -500,11 +595,11 @@ class UIScadaMonitor(ctk.CTkFrame):
         )
         self.settings_tabs.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
-        tab_filter = self.settings_tabs.add("Bộ lọc")
-        tab_sw     = self.settings_tabs.add("SolarWinds")
-        tab_audio  = self.settings_tabs.add("Âm thanh")
-        tab_vision = self.settings_tabs.add("Vision")
-        tab_test   = self.settings_tabs.add("Kiểm tra")
+        tab_filter = self._make_settings_scroll_tab(self.settings_tabs.add("Bộ lọc"))
+        tab_sw     = self._make_settings_scroll_tab(self.settings_tabs.add("SolarWinds"))
+        tab_audio  = self._make_settings_scroll_tab(self.settings_tabs.add("Âm thanh"))
+        tab_vision = self._make_settings_scroll_tab(self.settings_tabs.add("Vision"))
+        tab_test   = self._make_settings_scroll_tab(self.settings_tabs.add("Kiểm tra"))
 
         self._build_filter_settings(tab_filter)
         self._build_solarwinds_settings(tab_sw)
@@ -516,6 +611,12 @@ class UIScadaMonitor(ctk.CTkFrame):
             self.settings_tabs._segmented_button.grid_forget()
         except Exception:
             pass
+
+    def _make_settings_scroll_tab(self, tab):
+        """Tạo vùng nội dung cuộn đồng nhất cho mọi tab cài đặt."""
+        content = ctk.CTkScrollableFrame(tab, fg_color="transparent", corner_radius=0)
+        content.pack(fill="both", expand=True)
+        return content
 
 
 
@@ -530,6 +631,13 @@ class UIScadaMonitor(ctk.CTkFrame):
         toolbar.pack(fill="x", padx=20, pady=(15, 10))
 
         ctk.CTkLabel(toolbar, text="NHẬT KÝ SỰ KIỆN THỜI GIAN THỰC", font=Style.FONT_BOLD_14, text_color=Style.TEXT_SECONDARY).pack(side="left")
+
+        self.sw_pin_active = ctk.CTkSwitch(
+            toolbar, text="PIN SỰ CỐ", variable=self._pin_active_var,
+            progress_color=Style.COLOR_PRIMARY, fg_color=Style.SURFACE_CONTAINER,
+            font=Style.FONT_BOLD_11, command=self._on_pin_toggle,
+        )
+        self.sw_pin_active.pack(side="left", padx=(16, 0))
 
         # ---- Functional Buttons (Moved Up to same row as Title) ----
         # Right Filters (Modern segmented control style)
@@ -575,10 +683,10 @@ class UIScadaMonitor(ctk.CTkFrame):
 
         col_defs = [
             ("THỜI GIAN",  130, "w"),
-            ("TRẠM / NODE",  200, "w"),
+            ("TRẠM / NODE",  250, "w"),
             ("LOẠI",       120, "w"),
             ("NỘI DUNG SỰ KIỆN",     0, "ew"),
-            ("HÀNH ĐỘNG",   220, "e"),
+            ("",   220, "e"),
         ]
         for i, (h, w, sticky) in enumerate(col_defs):
             kw = {"width": w} if w else {}
@@ -713,7 +821,29 @@ class UIScadaMonitor(ctk.CTkFrame):
             b.grid(row=i//2, column=i%2, padx=4, pady=4, sticky="ew")
         test_grid.columnconfigure((0, 1), weight=1)
 
-        ctk.CTkButton(parent, text="🐞 GIẢ LẬP SỰ CỐ KHẨN CẤP", font=Style.FONT_BOLD_11, height=40,
+        # ── Giả lập từng loại sự cố để kiểm tra hiển thị + âm thanh ──
+        self._neon_section(parent, "GIẢ LẬP SỰ CỐ THEO TÌNH HUỐNG", icon="🧪")
+        scen_grid = ctk.CTkFrame(parent, fg_color="transparent")
+        scen_grid.pack(fill="x", padx=16, pady=10)
+
+        scenarios = [
+            ("📡 MẤT KẾT NỐI TRẠM", "node_down",      Style.COLOR_DANGER),
+            ("✅ TRẠM PHỤC HỒI",     "node_up",        "#27ae60"),
+            ("🔌 INTERFACE DOWN",    "interface_down", "#FF8C00"),
+            ("🔗 INTERFACE UP",      "interface_up",   "#27ae60"),
+            ("👥 NEIGHBOR DOWN",     "neighbor",       "#FF8C00"),
+            ("🛰️ SDH ĐỨT TUYẾN",     "sdh_down",       "#9b59b6"),
+            ("🧊 SDH TREO ROI",      "sdh_stuck",      "#9b59b6"),
+        ]
+        for i, (txt, scen, color) in enumerate(scenarios):
+            b = ctk.CTkButton(scen_grid, text=txt, font=Style.FONT_BOLD_11, height=34,
+                              fg_color="transparent", border_color=color, border_width=1,
+                              text_color=color, hover_color=Style.SURFACE_CONTAINER,
+                              command=lambda s=scen: self._trigger_test_scenario(s))
+            b.grid(row=i//2, column=i%2, padx=4, pady=4, sticky="ew")
+        scen_grid.columnconfigure((0, 1), weight=1)
+
+        ctk.CTkButton(parent, text="🐞 GIẢ LẬP SỰ CỐ NGẪU NHIÊN (DOWN/UP)", font=Style.FONT_BOLD_11, height=40,
                       fg_color=Style.EMERGENCY_BG, border_color=Style.EMERGENCY_BORDER, border_width=1,
                       text_color=Style.COLOR_DANGER, hover_color=Style.EMERGENCY_HOVER,
                       command=self._trigger_test_incident).pack(fill="x", padx=16, pady=(10, 20))
@@ -813,6 +943,19 @@ class UIScadaMonitor(ctk.CTkFrame):
         self.slider_min_line_settings.pack(side="left", fill="x", expand=True)
         self.lbl_min_line_settings = ctk.CTkLabel(minline_f, text="70 px", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
         self.lbl_min_line_settings.pack(side="left", padx=10)
+
+        ctk.CTkLabel(panel, text="THỜI GIAN CÔ LẬP MỖI TUYẾN ĐỨT (PHÚT)", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
+        cooldown_f = ctk.CTkFrame(panel, fg_color="transparent")
+        cooldown_f.pack(fill="x", padx=16, pady=(5, 10))
+        self.slider_cluster_cooldown = ctk.CTkSlider(
+            cooldown_f, from_=0, to=240, number_of_steps=48,
+            fg_color=Style.SURFACE_CONTAINER, progress_color=Style.COLOR_PRIMARY,
+            button_color=Style.COLOR_PRIMARY, command=self._on_cluster_cooldown_change
+        )
+        self.slider_cluster_cooldown.set(180)
+        self.slider_cluster_cooldown.pack(side="left", fill="x", expand=True)
+        self.lbl_cluster_cooldown = ctk.CTkLabel(cooldown_f, text="180 phút", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
+        self.lbl_cluster_cooldown.pack(side="left", padx=10)
 
         ctk.CTkLabel(panel, text="SỐ LƯỢT QUÉT ĐỨNG HÌNH ĐỂ CẢNH BÁO TREO", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
         freeze_f = ctk.CTkFrame(panel, fg_color="transparent")
@@ -981,7 +1124,7 @@ class UIScadaMonitor(ctk.CTkFrame):
                         # Clean up and log
                         print(f"[UI] Tcl/Image error during refresh: {e}")
                         self.lbl_thumbnail._image_ref = None
-                        return # Skip this frame
+                        # Bỏ frame lỗi nhưng vẫn để vòng refresh chạy ở nhịp kế tiếp.
                     
                     # Cập nhật vision status
                     is_down = getattr(self._vision, '_is_currently_down', False)
@@ -1131,6 +1274,13 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._vision.set_freeze_scan_threshold(scans)
         print(f"[UI] Cảnh báo treo ROI sau {scans} lượt quét không đổi.")
 
+    def _on_cluster_cooldown_change(self, val):
+        minutes = int(float(val))
+        if hasattr(self, 'lbl_cluster_cooldown'):
+            self.lbl_cluster_cooldown.configure(text=f"{minutes} phút")
+        self._vision.set_cluster_cooldown_seconds(minutes * 60)
+        print(f"[UI] Cooldown cô lập mỗi tuyến đứt: {minutes} phút.")
+
     def _on_freeze_detection_toggle(self):
         enabled = bool(self._freeze_detection_var.get()) if hasattr(self, '_freeze_detection_var') else True
         self._vision.set_freeze_detection_enabled(enabled)
@@ -1233,7 +1383,12 @@ class UIScadaMonitor(ctk.CTkFrame):
                 if hasattr(self, '_freeze_detection_var'):
                     self._vision.set_freeze_detection_enabled(bool(self._freeze_detection_var.get()))
                 
-                self._scraper.start()
+                if not self._scraper.start():
+                    messagebox.showwarning(
+                        "Đang dừng phiên cũ",
+                        "Phiên SolarWinds trước chưa dừng hẳn. Vui lòng chờ vài giây rồi bật lại.",
+                    )
+                    return
                 self._vision.start()
                 self.btn_toggle.configure(text="⏹  Dừng Giám sát", fg_color=Style.COLOR_DANGER)
                 self._set_status("🔄 Đang kết nối...", "#f39c12")
@@ -1262,19 +1417,313 @@ class UIScadaMonitor(ctk.CTkFrame):
 
     # ──────────────────────── EVENT PROCESSING ────────────────
     def _on_new_events(self, raw):
-        filtered = EventFilter.filter_events(raw)
-        if filtered:
-            self.after(0, lambda: self._process_events(filtered))
+        """Callback thread-safe từ scraper/Vision; không gọi Tkinter ngoài UI thread."""
+        self._event_queue.put(list(raw or []))
+
+    def _drain_external_callbacks(self):
+        """Nhận callback nền và xử lý tập trung trên Tkinter main thread."""
+        combined_events = []
+        try:
+            while True:
+                combined_events.extend(self._event_queue.get_nowait())
+        except queue.Empty:
+            pass
+
+        if combined_events:
+            filtered = EventFilter.filter_events(combined_events)
+            if filtered:
+                self._process_events(filtered)
+
+        latest_status = None
+        try:
+            while True:
+                latest_status = self._status_queue.get_nowait()
+        except queue.Empty:
+            pass
+        if latest_status is not None:
+            color = _COLOR_CONNECTED if "🟢" in latest_status else _COLOR_DISCONNECTED
+            self._set_status(latest_status, color)
+
+        self.after(100, self._drain_external_callbacks)
+
+    def _alarm_key(self, event_type: str, node: str) -> tuple[str, str]:
+        normalized_node = IncidentLogger._sanitize_node(node or "").casefold()
+        return event_type, normalized_node
+
+    def _resolve_alarm_node(self, node: str):
+        """Đóng các cảnh báo nghiêm trọng thuộc đúng node vừa phục hồi."""
+        normalized_node = IncidentLogger._sanitize_node(node or "").casefold()
+        self._active_critical_alerts = {
+            key for key in self._active_critical_alerts if key[1] != normalized_node
+        }
+
+    # ──────────────────────── PINNED INCIDENTS (VISION PANE) ───
+    def _pin_node_key(self, node: str) -> str:
+        return IncidentLogger._sanitize_node(node or "").casefold()
+
+    def _pin_event_key(self, event_meta: dict) -> str:
+        """Tạo khóa pin riêng cho từng interface trên cùng một node."""
+        node_key = self._pin_node_key(event_meta.get("node", ""))
+        interface = (event_meta.get("interface") or "").casefold()
+        if event_meta.get("target_type") == "interface" and interface:
+            return f"{node_key}|interface|{interface}"
+        return node_key
+
+    def _upsert_pinned_event(self, ev):
+        """Thêm/cập nhật một sự cố còn tồn tại vào khung pin."""
+        if not self._pin_active_var.get():
+            return
+        event_meta = EventFilter.describe_target(ev)
+        if event_meta["is_neighbor"] or ev.get("is_neighbor_group"):
+            return
+        node = event_meta["node"] or ev.get("node", "")
+        etype = ev.get("event_type", "")
+        key = self._pin_event_key(event_meta)
+
+        job = self._pinned_remove_jobs.pop(key, None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+
+        entry = self._pinned_incidents.get(key)
+        if entry is None:
+            entry = {
+                "node": node,
+                "types": set(),
+                "time": "",
+                "message": "",
+                "status": "down",
+                "pin_key": key,
+                "display_target": event_meta["display_target"],
+                "target_type": event_meta["target_type"],
+            }
+            self._pinned_incidents[key] = entry
+
+        entry["node"] = node or entry["node"]
+        entry["display_target"] = event_meta["display_target"] or entry.get("display_target", entry["node"])
+        entry["target_type"] = event_meta["target_type"] or entry.get("target_type", "node")
+        entry["types"].add(etype)
+        entry["time"] = ev.get("time", "") or entry["time"]
+        entry["message"] = ev.get("message") or ev.get("msg", "") or entry["message"]
+        entry["status"] = "down"
+        self._refresh_pinned_view()
+
+    def _mark_pinned_recovered(self, event):
+        """Đánh dấu sự cố đã phục hồi, tích xanh 15s rồi tự xóa khỏi khung pin."""
+        if isinstance(event, dict):
+            key = self._pin_event_key(EventFilter.describe_target(event))
+        else:
+            key = self._pin_node_key(event)
+        entry = self._pinned_incidents.get(key)
+        if entry is None:
+            return
+        entry["status"] = "recovered"
+        self._refresh_pinned_view()
+
+        old_job = self._pinned_remove_jobs.pop(key, None)
+        if old_job is not None:
+            try:
+                self.after_cancel(old_job)
+            except Exception:
+                pass
+        self._pinned_remove_jobs[key] = self.after(15000, lambda k=key: self._purge_pinned_event(k))
+
+    def _purge_pinned_event(self, key: str):
+        self._pinned_remove_jobs.pop(key, None)
+        self._pinned_incidents.pop(key, None)
+        self._refresh_pinned_view()
+
+    def _delete_pinned_event(self, key: str):
+        """Bỏ một dòng khỏi khung pin mà không xóa lịch sử sự kiện gốc."""
+        job = self._pinned_remove_jobs.pop(key, None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._pinned_incidents.pop(key, None)
+        self._refresh_pinned_view()
+
+    def _on_pin_toggle(self):
+        if not self._pin_active_var.get():
+            for job in self._pinned_remove_jobs.values():
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+            self._pinned_remove_jobs.clear()
+            self._pinned_incidents.clear()
+        else:
+            self._seed_pinned_from_active()
+        self._refresh_pinned_view()
+
+    def _seed_pinned_from_active(self):
+        """Nạp lại khung pin dựa trên các cảnh báo nghiêm trọng đang tồn tại."""
+        for etype, normalized_node in self._active_critical_alerts:
+            match = next(
+                (
+                    ev for ev in self._incidents
+                    if ev.get("event_type") == etype
+                    and self._pin_node_key(ev.get("node", "")) == normalized_node
+                ),
+                None,
+            )
+            if match is not None:
+                self._upsert_pinned_event(match)
+
+    def _refresh_pinned_view(self):
+        if not hasattr(self, "_pinned_items_frame"):
+            return
+        for widget in self._pinned_items_frame.winfo_children():
+            widget.destroy()
+
+        if not self._pin_active_var.get() or not self._pinned_incidents:
+            self._pinned_items_frame.pack_forget()
+            self._pinned_empty.configure(
+                text="Đã tắt khung pin" if not self._pin_active_var.get() else "Chưa có sự kiện pin"
+            )
+            self._pinned_empty.pack(fill="x", padx=14, pady=12)
+            self.lbl_pinned_hint.configure(text="")
+            return
+
+        self._pinned_empty.pack_forget()
+        self._pinned_items_frame.pack(fill="x", padx=8, pady=8)
+
+        down_count = sum(1 for e in self._pinned_incidents.values() if e["status"] == "down")
+        self.lbl_pinned_hint.configure(
+            text=f"{down_count} ĐANG MẤT KẾT NỐI" if down_count else "ĐÃ PHỤC HỒI"
+        )
+
+        for entry in sorted(self._pinned_incidents.values(), key=lambda e: e["time"], reverse=True):
+            self._render_pinned_item(entry)
+
+    def _render_pinned_item(self, entry):
+        is_down = entry["status"] == "down"
+        icon, incident_label, incident_color = self._pinned_incident_style(entry)
+        color = incident_color if is_down else Style.COLOR_SUCCESS
+
+        row = ctk.CTkFrame(self._pinned_items_frame, fg_color=Style.BG_CARD, corner_radius=8,
+                            border_color=color, border_width=1)
+        row.pack(fill="x", pady=3)
+
+        state_icon = "✓" if not is_down else icon
+        ctk.CTkLabel(row, text=f"{state_icon} {entry.get('display_target') or entry['node']}", font=Style.FONT_BOLD_11,
+                     text_color=color, anchor="w").pack(side="left", padx=10, pady=6)
+
+        status_text = "MẤT KẾT NỐI" if is_down else "ĐÃ PHỤC HỒI"
+        ctk.CTkLabel(
+            row, text=f"{incident_label} • {status_text}", font=Style.FONT_BOLD_11, text_color=color
+        ).pack(side="right", padx=10)
+        self._bind_pinned_context_menu(row, entry["pin_key"])
+
+    @staticmethod
+    def _pinned_incident_style(entry):
+        """Trả về biểu tượng, nhãn và màu nhận diện của sự cố đang pin."""
+        event_types = entry.get("types", set())
+        if TYPE_SDH_STUCK in event_types:
+            return "🧊", "SDH TREO ROI", "#7C3AED"
+        if TYPE_SDH_DOWN in event_types:
+            return "📡", "SDH ĐỨT TUYẾN", "#A855F7"
+        if TYPE_INTERFACE in event_types:
+            return "🔌", "INTERFACE DOWN", Style.COLOR_WARNING
+        return "●", "NODE DOWN", Style.COLOR_DANGER
+
+    def _bind_pinned_context_menu(self, row, key: str):
+        """Gắn menu chuột phải xóa riêng dòng đang được pin."""
+        menu = tk.Menu(row, tearoff=0)
+        menu.add_command(label="🗑 Xóa sự kiện pin", command=lambda: self._delete_pinned_event(key))
+
+        def show_menu(event):
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+
+        def bind_recursive(widget):
+            widget.bind("<Button-3>", show_menu, add="+")
+            widget.bind("<Button-2>", show_menu, add="+")
+            for child in widget.winfo_children():
+                bind_recursive(child)
+
+        bind_recursive(row)
+
+    def _load_recent_incidents(self):
+        """Khôi phục tối đa 100 event gần nhất để có thể ACK sau khi mở lại app."""
+        rows = self._logger.read_incidents(limit=_MAX_DISPLAY_ROWS)
+        events = [
+            {
+                "time": row.get("timestamp", ""),
+                "node": row.get("node", ""),
+                "event_type": row.get("event_type", ""),
+                "message": "",
+                "is_ack": row.get("acknowledged") == "Yes",
+            }
+            for row in rows
+        ]
+
+        self._incidents = list(reversed(events))
+        for event in events:
+            if not event["is_ack"] and event["event_type"] in _PINNED_EVENT_TYPES:
+                if event["event_type"] in _CRITICAL_EVENT_TYPES:
+                    self._active_critical_alerts.add(
+                        self._alarm_key(event["event_type"], event["node"])
+                    )
+                self._upsert_pinned_event(event)
+            elif event["event_type"] == TYPE_UP:
+                self._resolve_alarm_node(event["node"])
+                self._mark_pinned_recovered(event)
+        self._seed_pinned_from_active()
+        self._rebuild_filtered_view()
+        self._refresh_stats()
 
     def _process_events(self, events):
-        for ev in events:
+        grouped_events = self._group_neighbor_events(events)
+        fresh_events = []
+        needs_full_rebuild = False
+        # 1. Ghi log + cập nhật state + đưa vào danh sách nội bộ (chưa vẽ UI, chưa phát âm)
+        for ev in grouped_events:
             self._logger.log_incident(ev)
             etype = ev.get("event_type", "")
             node  = ev.get("node", "")
-            self._play_sound_windows(etype, node)
-            self._add_row(ev)
+            if etype in _CRITICAL_EVENT_TYPES:
+                self._active_critical_alerts.add(self._alarm_key(etype, node))
+                self._upsert_pinned_event(ev)
+            elif etype == TYPE_INTERFACE:
+                self._upsert_pinned_event(ev)
+            elif etype == TYPE_UP:
+                self._resolve_alarm_node(node)
+                self._mark_pinned_recovered(ev)
+            is_fresh, truncated = self._add_row(ev, rebuild=False)
+            if is_fresh:
+                fresh_events.append(ev)
+            else:
+                # Event bị gộp vào dòng neighbor đã render sẵn -> badge/message
+                # của dòng đó đã đổi, phải rebuild toàn bộ mới cập nhật đúng.
+                needs_full_rebuild = True
+            needs_full_rebuild = needs_full_rebuild or truncated
+
+        # 2. Vẽ event mới lên nhật ký TRƯỚC khi phát âm thanh. Khi có event bị
+        # gộp vào dòng cũ hoặc danh sách vừa bị cắt bớt, phải rebuild toàn bộ
+        # để khớp lại đúng nội dung; ngược lại chỉ cần chèn thêm các dòng mới
+        # lên đầu, tránh huỷ/vẽ lại toàn bộ danh sách mỗi lần có event tới.
+        if needs_full_rebuild:
+            self._rebuild_filtered_view()
+        else:
+            for ev in fresh_events:
+                if self._row_visible(ev):
+                    self._render_row(ev, insert_top=True)
+            self._update_event_footer()
         self._refresh_stats()
-        print(f"[UI] Đã cập nhật {len(events)} sự cố mới lên bảng.")
+
+        # 3. Phát âm thanh sau khi event đã hiển thị, để không bị chen trước UI.
+        # Các event neighbor bị gộp vào dòng đã tồn tại (is_fresh=False) không
+        # phát lại âm thanh vì cảnh báo đó vẫn đang kêu liên tục.
+        for ev in fresh_events:
+            self._play_sound_windows(ev.get("event_type", ""), ev.get("node", ""))
+
+        print(f"[UI] Đã cập nhật {len(fresh_events)}/{len(grouped_events)} sự cố mới lên bảng.")
 
     def _play_sound_windows(self, event_type: str, node: str = ""):
         """Phát âm thanh + giọng nói thông báo thông qua Audio Engine V3.
@@ -1285,13 +1734,24 @@ class UIScadaMonitor(ctk.CTkFrame):
         """
         try:
             muted = self._audio.is_muted(event_type) if hasattr(self._audio, "is_muted") else False
-            # Phát âm thanh song song, không block việc render cảnh báo
+            keep_siren = event_type == TYPE_UP and bool(self._active_critical_alerts)
+            # Phát âm thanh song song, không block việc render cảnh báo.
             threading.Thread(
                 target=self._audio.trigger,
-                kwargs={"event_type": event_type, "node": node},
+                kwargs={
+                    "event_type": event_type,
+                    "node": node,
+                    "allow_recovery_sound": not keep_siren,
+                },
                 daemon=True,
             ).start()
-            if event_type in [TYPE_NODE, TYPE_SDH_DOWN, TYPE_SDH_STUCK] and not muted:
+            if keep_siren:
+                print(
+                    f"[UI] Đã ghi nhận phục hồi {node}, nhưng còn "
+                    f"{len(self._active_critical_alerts)} cảnh báo nghiêm trọng; giữ nguyên còi."
+                )
+                return
+            if event_type in _CRITICAL_EVENT_TYPES and not muted:
                 self._activate_siren_ui()
             elif event_type == TYPE_UP:
                 self._clear_siren_ui()
@@ -1311,35 +1771,149 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._show_siren_indicator(False)
 
     def _on_status_change(self, status):
-        color = _COLOR_CONNECTED if "🟢" in status else _COLOR_DISCONNECTED
-        self.after(0, lambda: self._set_status(status, color))
+        self._status_queue.put(status)
 
     # ──────────────────────── ROW RENDERING ───────────────────
-    def _add_row(self, event):
+    def _group_neighbor_events(self, events):
+        grouped = []
+        bucket = []
+        for ev in events:
+            msg = ev.get("message") or ev.get("msg") or ""
+            if EventFilter.is_neighbor_event(msg):
+                bucket.append(ev)
+                continue
+            if bucket:
+                grouped.append(self._merge_neighbor_bucket(bucket))
+                bucket = []
+            grouped.append(ev)
+        if bucket:
+            grouped.append(self._merge_neighbor_bucket(bucket))
+        return grouped
+
+    def _merge_neighbor_bucket(self, bucket):
+        first = dict(bucket[0])
+        first["base_message"] = first.get("message") or first.get("msg") or ""
+        first["neighbor_count"] = len(bucket)
+        first["is_neighbor_group"] = True
+        first["event_type"] = first.get("event_type") or TYPE_INTERFACE
+        first["message"] = self._format_neighbor_message(first)
+        return first
+
+    def _format_neighbor_message(self, entry) -> str:
+        base = entry.get("base_message") or entry.get("message") or ""
+        count = entry.get("neighbor_count", 1)
+        return f"{base} (gộp {count} sự kiện)" if count > 1 else base
+
+    def _parse_event_time(self, ev):
+        try:
+            return datetime.strptime(ev.get("time", ""), "%d/%m/%Y %H:%M:%S")
+        except (ValueError, TypeError):
+            return None
+
+    def _merge_with_recent_neighbor(self, event) -> bool:
+        """Gộp một neighbor-event mới vào dòng neighbor gần nhất nếu cùng
+        node/loại và nằm trong cửa sổ _neighbor_group_window_seconds, để
+        tránh tạo hàng loạt dòng riêng lẻ khi neighbor rung lắc liên tục."""
+        if not self._incidents:
+            return False
+        recent = self._incidents[0]
+        if not recent.get("is_neighbor_group"):
+            return False
+        if self._pin_node_key(recent.get("node", "")) != self._pin_node_key(event.get("node", "")):
+            return False
+        if recent.get("event_type") != event.get("event_type"):
+            return False
+
+        recent_time = self._parse_event_time(recent)
+        new_time = self._parse_event_time(event)
+        if recent_time is None or new_time is None:
+            return False
+        if abs((new_time - recent_time).total_seconds()) > self._neighbor_group_window_seconds:
+            return False
+
+        recent["neighbor_count"] = recent.get("neighbor_count", 1) + event.get("neighbor_count", 1)
+        recent["time"] = event.get("time") or recent.get("time")
+        recent["message"] = self._format_neighbor_message(recent)
+        return True
+
+    def _add_row(self, event, rebuild=True):
+        """Chèn event vào danh sách incident. Trả về (is_fresh, truncated):
+        is_fresh=False nghĩa là event đã được gộp vào một dòng neighbor có
+        sẵn (không cần vẽ dòng mới); truncated=True nghĩa là danh sách vừa
+        bị cắt bớt nên view cần rebuild toàn bộ."""
+        if event.get("is_neighbor_group") and self._merge_with_recent_neighbor(event):
+            if rebuild:
+                self._rebuild_filtered_view()
+            return False, False
+
         self._incidents.insert(0, event)
-        
-        if len(self._incidents) > _MAX_DISPLAY_ROWS:
+
+        truncated = len(self._incidents) > _MAX_DISPLAY_ROWS
+        if truncated:
             self._incidents = self._incidents[:_MAX_DISPLAY_ROWS]
-            
-        self._rebuild_filtered_view()
+
+        if rebuild:
+            self._rebuild_filtered_view()
+        return True, truncated
+
+    def _truncate_to_width(self, text: str, font_spec, max_px: int) -> str:
+        """Cắt chuỗi cho vừa max_px theo bề rộng pixel THỰC của font (không cắt
+        theo số ký tự cố định), thêm dấu … khi bị cắt. Nhờ vậy tên node/interface
+        dài không tràn sang cột kế bên và làm lệch cột LOẠI."""
+        text = text or ""
+        try:
+            import tkinter.font as tkfont
+            if not hasattr(self, "_measure_font_cache"):
+                self._measure_font_cache = {}
+            key = tuple(font_spec)
+            f = self._measure_font_cache.get(key)
+            if f is None:
+                family = font_spec[0]
+                size = font_spec[1] if len(font_spec) > 1 else 12
+                weight = font_spec[2] if len(font_spec) > 2 else "normal"
+                f = tkfont.Font(family=family, size=size, weight=weight)
+                self._measure_font_cache[key] = f
+            if f.measure(text) <= max_px:
+                return text
+            ellipsis = "…"
+            while text and f.measure(text + ellipsis) > max_px:
+                text = text[:-1]
+            return (text + ellipsis) if text else ellipsis
+        except Exception:
+            # Fallback thô nếu không đo được font.
+            return text if len(text) <= 24 else text[:23] + "…"
 
     def _render_row(self, event, insert_top=False):
         etype = event.get("event_type", "")
-        
-        # Stitch Design: Card-based rows
+        display_target = event.get("display_target") or event.get("node", "")
+        target_type = event.get("target_type", "node")
         row = ctk.CTkFrame(self.event_scroll, fg_color=Style.BG_CARD, corner_radius=12)
         if insert_top:
-            row.pack(fill="x", pady=6, padx=10, before=self.event_scroll.winfo_children()[0] if self.event_scroll.winfo_children() else None)
+            # Chỉ lấy các dòng ĐÃ được pack và loại chính row vừa tạo ra.
+            # Không dùng winfo_children()[0]: ngay sau khi tạo, row đã là con
+            # của event_scroll nên winfo_children() có chứa chính nó -> khi danh
+            # sách trống sẽ thành pack(before=row) và Tkinter báo lỗi "isn't
+            # packed", làm event thời gian thực không hiển thị. pack_slaves()
+            # trả về đúng thứ tự hiển thị nên dòng mới luôn nằm trên cùng.
+            packed_rows = [w for w in self.event_scroll.pack_slaves() if w is not row]
+            if packed_rows:
+                row.pack(fill="x", pady=6, padx=10, before=packed_rows[0])
+            else:
+                row.pack(fill="x", pady=6, padx=10)
         else:
             row.pack(fill="x", pady=6, padx=10)
 
         # High-Density Warn: Determine base color
         is_down = etype in (TYPE_NODE, TYPE_SDH_DOWN, TYPE_SDH_STUCK)
         is_ack  = event.get("is_ack", False)
+        is_neighbor = event.get("is_neighbor_group", False)
         
         if is_ack:
             row.default_bg = _COLOR_ROW_ACK
             row.hover_bg   = Style.adjust_brightness(_COLOR_ROW_ACK, 0.04)
+        elif is_neighbor:
+            row.default_bg = Style.BG_CARD
+            row.hover_bg   = Style.adjust_brightness(Style.BG_CARD, 0.04)
         else:
             row.default_bg = Style.SURFACE_DANGER if is_down else Style.BG_CARD
             row.hover_bg   = Style.SURFACE_DANGER_HOVER if is_down else Style.adjust_brightness(Style.BG_CARD, 0.04)
@@ -1359,13 +1933,19 @@ class UIScadaMonitor(ctk.CTkFrame):
 
         self._display_rows.append(row)
         row.columnconfigure(0, minsize=130)
-        row.columnconfigure(1, minsize=200)
+        row.columnconfigure(1, minsize=250)
         row.columnconfigure(2, minsize=120)
         row.columnconfigure(3, weight=1)
-        row.columnconfigure(4, minsize=220)
+        row.columnconfigure(4, minsize=90)
 
         msg = event.get("message") or event.get("msg", "")
         node = event.get("node", "")
+        event_meta = EventFilter.describe_target(event)
+        display_target = event.get("display_target") or event_meta["display_target"]
+        target_type = event.get("target_type") or event_meta["target_type"]
+        event["display_target"] = display_target
+        event["target_type"] = target_type
+        event["interface"] = event.get("interface") or event_meta["interface"]
         time_str = event.get("time", "")[:16]
 
         # Badge colors for Stitch (tuple tự đổi theo theme)
@@ -1379,46 +1959,42 @@ class UIScadaMonitor(ctk.CTkFrame):
         fg, bg = badge_cfg.get(etype, (Style.TEXT_MAIN, Style.BG_CARD))
         
         badge_text = etype.upper()
-        if etype == TYPE_NODE: badge_text = "NODE DOWN"
-        if etype == TYPE_INTERFACE: badge_text = "INTF DOWN"
-        if etype == TYPE_SDH_STUCK: badge_text = "SDH TREO"
-        if etype == TYPE_UP:   
-            badge_text = "NODE UP" if "Node" in msg else "INTF UP"
+        if event.get("is_neighbor_group"):
+            badge_text = f"NEIGHBOR x{event.get('neighbor_count', 1)}"
+        elif etype == TYPE_NODE:
+            badge_text = "NODE DOWN"
+        elif etype == TYPE_INTERFACE:
+            badge_text = "INTF DOWN"
+        elif etype == TYPE_SDH_STUCK:
+            badge_text = "SDH TREO"
+        elif etype == TYPE_UP:
+            badge_text = "INTF UP" if target_type == "interface" else "NODE UP"
 
         # Content Rendering
-        # Content Rendering - Reduced vertical padding for compact look
+        # cho phép hiển thị dài hơn một chút trước khi cắt để giảm dấu … quá sớm
         ctk.CTkLabel(row, text=time_str, font=Style.FONT_MAIN_12, text_color=Style.TEXT_SUB, width=130, anchor="w"
                      ).grid(row=0, column=0, padx=(20, 10), pady=10, sticky="w")
 
         node_color = Style.COLOR_DANGER if "DOWN" in badge_text else Style.TEXT_MAIN
-        ctk.CTkLabel(row, text=node[:25], font=Style.FONT_BOLD_14,
-                     width=200, anchor="w", text_color=node_color).grid(row=0, column=1, padx=(20, 10), sticky="w")
+        # Bọc tên trong khung cố định 250px + tắt tự co giãn: text dài sẽ bị cắt
+        # ở mép khung (không có "…") và grid không bị nới rộng nên cột LOẠI luôn
+        # thẳng hàng, không bị đẩy sang phải ở các dòng tên dài.
+        name_holder = ctk.CTkFrame(row, fg_color="transparent", width=250, height=28)
+        name_holder.grid(row=0, column=1, padx=(20, 10), sticky="w")
+        name_holder.grid_propagate(False)
+        name_holder.pack_propagate(False)
+        ctk.CTkLabel(name_holder, text=display_target, font=Style.FONT_BOLD_14,
+                     anchor="w", text_color=node_color).pack(side="left", fill="both", expand=True)
 
         badge = ctk.CTkLabel(row, text=badge_text, font=Style.FONT_BOLD_12,
                              fg_color=bg, text_color=fg, width=100, height=26, corner_radius=6)
         badge.grid(row=0, column=2, padx=(20, 10), sticky="w")
 
         ctk.CTkLabel(row, text=msg[:100], font=Style.FONT_MAIN_13, text_color=Style.TEXT_MAIN, anchor="w"
-                      ).grid(row=0, column=3, padx=(20, 10), sticky="ew")
+                      ).grid(row=0, column=3, padx=(20, 20), sticky="ew")
 
-        actions = ctk.CTkFrame(row, fg_color="transparent")
-        actions.grid(row=0, column=4, padx=(20, 20), sticky="e")
-        ctk.CTkButton(
-            actions, text="COPY", width=70, height=28, corner_radius=8,
-            fg_color=Style.SURFACE_CONTAINER, hover_color=Style.SURFACE_CONTAINER_HIGH,
-            font=Style.FONT_BOLD_11, command=lambda e=event: self._copy_event_text(e)
-        ).pack(side="left", padx=(0, 8))
-
-        if etype != TYPE_UP:
-            ctk.CTkButton(actions, text="ACK", width=60, height=28, fg_color=Style.SURFACE_HIGH, corner_radius=8,
-                          font=Style.FONT_BOLD_11, command=lambda e=event: self._ack_event(row, e)
-                          ).pack(side="left", padx=(0, 8))
-
-        ctk.CTkButton(
-            actions, text="XÓA", width=60, height=28, corner_radius=8,
-            fg_color=Style.SURFACE_CONTAINER_HIGH, hover_color=Style.COLOR_DANGER,
-            font=Style.FONT_BOLD_11, command=lambda e=event: self._delete_event(e)
-        ).pack(side="left")
+        # Menu chuột phải: Copy + Xóa (thay cho các nút trên mỗi dòng cho gọn).
+        self._bind_row_context_menu(row, event)
 
     def _set_filter(self, mode):
         self._display_filter = mode
@@ -1462,21 +2038,6 @@ class UIScadaMonitor(ctk.CTkFrame):
         return True
 
     # ──────────────────────── ACTIONS ─────────────────────────
-    def _ack_event(self, widget, ev):
-        self._logger.acknowledge_incident(ev.get("time"), ev.get("node"))
-        ev["is_ack"] = True # Persist state in data
-        etype = ev.get("event_type")
-        if etype in (TYPE_NODE, TYPE_SDH_DOWN, TYPE_SDH_STUCK):
-            self._kill_all_alerts()
-        # ACK sự cố SDH → báo Vision im hẳn cụm đang hoạt động (không báo lại theo timer)
-        if etype in (TYPE_SDH_DOWN, TYPE_SDH_STUCK):
-            try:
-                self._vision.ack_all_active()
-            except Exception as e:
-                print(f"[UI] Không thể ACK cụm Vision: {e}")
-        self._rebuild_filtered_view()
-        self._refresh_stats()
-
     def _copy_event_text(self, ev):
         parts = [
             ev.get("time", ""),
@@ -1492,6 +2053,61 @@ class UIScadaMonitor(ctk.CTkFrame):
             print(f"[UI] Đã copy nội dung sự kiện: {text}")
         except Exception as e:
             messagebox.showerror("Lỗi copy", f"Không thể copy nội dung sự kiện: {e}")
+
+    def _bind_row_context_menu(self, row, event):
+        """Gắn menu chuột phải (ACK + Copy + Xóa) cho một dòng sự kiện và widget con."""
+        menu = tk.Menu(row, tearoff=0)
+        # ACK chỉ có ý nghĩa với sự cố (DOWN), không áp dụng cho sự kiện phục hồi.
+        if event.get("event_type") != TYPE_UP and not event.get("is_ack"):
+            menu.add_command(label="✅ Xác nhận (ACK)",
+                             command=lambda r=row, e=event: self._ack_event(r, e))
+            menu.add_separator()
+        menu.add_command(label="📋 Copy nội dung", command=lambda e=event: self._copy_event_text(e))
+        menu.add_separator()
+        menu.add_command(label="🗑 Xóa sự kiện", command=lambda e=event: self._delete_event(e))
+
+        def show_menu(ev):
+            try:
+                menu.tk_popup(ev.x_root, ev.y_root)
+            finally:
+                menu.grab_release()
+
+        # Bind cho cả dòng và mọi widget con để chuột phải ở đâu cũng ra menu.
+        def bind_recursive(widget):
+            # Nút phải: Windows/Linux dùng <Button-3>, macOS dùng <Button-2>.
+            widget.bind("<Button-3>", show_menu, add="+")
+            widget.bind("<Button-2>", show_menu, add="+")
+            for child in widget.winfo_children():
+                bind_recursive(child)
+
+        bind_recursive(row)
+
+    def _ack_event(self, row, ev):
+        """Xác nhận một sự cố: cập nhật màu tại chỗ, tắt còi nếu hết cảnh báo."""
+        ev["is_ack"] = True  # Persist state in data
+        if ev.get("event_type") in (TYPE_NODE, TYPE_SDH_DOWN, TYPE_SDH_STUCK):
+            self._active_critical_alerts.discard(
+                self._alarm_key(ev.get("event_type", ""), ev.get("node", ""))
+            )
+            if not self._active_critical_alerts:
+                self._kill_all_alerts()
+        if ev.get("event_type") in (TYPE_SDH_DOWN, TYPE_SDH_STUCK):
+            self._vision.ack_all_active()
+        # Tô lại màu ACK tại chỗ thay vì rebuild toàn bộ danh sách.
+        try:
+            row.is_ack = True
+            row.default_bg = _COLOR_ROW_ACK
+            row.hover_bg = Style.adjust_brightness(_COLOR_ROW_ACK, 0.04)
+            row.configure(fg_color=_COLOR_ROW_ACK)
+        except Exception:
+            pass
+        self._refresh_stats()
+        # Ghi CSV ở luồng nền để không chặn UI.
+        threading.Thread(
+            target=self._logger.acknowledge_incident,
+            args=(ev.get("time"), ev.get("node")),
+            daemon=True,
+        ).start()
 
     def _delete_event(self, ev):
         confirm = messagebox.askyesno("Xóa sự kiện", "Bạn có chắc muốn xóa sự kiện này không?")
@@ -1513,23 +2129,28 @@ class UIScadaMonitor(ctk.CTkFrame):
             print("[UI] Không tìm thấy bản ghi CSV tương ứng để xóa.")
 
     def _ack_all(self):
+        # ACK không làm đổi điều kiện hiển thị của dòng nào (event_type giữ nguyên),
+        # nên chỉ cần tô lại màu tại chỗ thay vì hủy + dựng lại toàn bộ danh sách
+        # (thao tác cực nặng, chính là nguyên nhân gây đơ trước đây).
+        ack_hover = Style.adjust_brightness(_COLOR_ROW_ACK, 0.04)
         for row_widget in self._display_rows:
             try:
-                row_widget.configure(fg_color=_COLOR_ROW_ACK)
                 row_widget.is_ack = True
+                row_widget.default_bg = _COLOR_ROW_ACK
+                row_widget.hover_bg = ack_hover
+                row_widget.configure(fg_color=_COLOR_ROW_ACK)
             except Exception:
                 pass
         for ev in self._incidents:
-            ev["is_ack"] = True # Persist state in data
-            self._logger.acknowledge_incident(ev.get("time"), ev.get("node"))
-        # ACK toàn bộ cụm Vision đang hoạt động → im hẳn tới khi phục hồi/tái phát
-        if hasattr(self._vision, "ack_all_active"):
-            try:
-                self._vision.ack_all_active()
-            except Exception as e:
-                print(f"[UI] Lỗi ACK cụm Vision: {e}")
+            ev["is_ack"] = True  # Persist state in data
+        self._active_critical_alerts.clear()
+        self._vision.ack_all_active()
         self._kill_all_alerts()
         self._refresh_stats()
+        # Ghi CSV ở luồng nền để không chặn UI khi file log lớn.
+        threading.Thread(
+            target=self._logger.acknowledge_all_incidents, daemon=True
+        ).start()
 
     def _reset_stats(self):
         """Reset bộ đếm và xóa log ngày hôm nay."""
@@ -1712,8 +2333,15 @@ class UIScadaMonitor(ctk.CTkFrame):
             "event_type": TYPE_UP if is_up_test else TYPE_NODE,
         }
         self.after(0, lambda: self._process_events([test_event]))
-        msg = "Đã gửi tín hiệu PHỤC HỒI (UP)." if is_up_test else "Đã gửi tín hiệu SẬP TRẠM (DOWN)."
+        msg = "Đã gửi tín hiệu PHỤC HỒI (UP)." if is_up_test else "Đã gửi tín hiệu MẤT KẾT NỐI TRẠM (DOWN)."
         messagebox.showinfo("Chế độ kiểm tra", f"{msg}\nKiểm tra còi hú, màu sắc và giọng nói thông báo.")
+
+    def _trigger_test_scenario(self, scenario: str):
+        """Bắn một sự kiện giả lập theo đúng kịch bản đã chọn vào luồng xử lý thật."""
+        test_event = EventFilter.build_test_event(scenario)
+        test_event["time"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        self.after(0, lambda: self._process_events([test_event]))
+        print(f"[TEST] Đã bắn kịch bản '{scenario}': {test_event.get('message', '')}")
 
     # ──────────────────────── SIREN / BLINK ───────────────────
     def _show_siren_indicator(self, on):

@@ -2,11 +2,12 @@ import os
 import subprocess
 import shutil
 import sys
+from app_version import APP_VERSION
 
 # Configuration
-PROJECT_DIR = os.path.abspath(".")
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 SPEC_FILE = "scada_local_monitor.spec"
-BUILD_NAME = "GIAMSAT_OT_2.0"
+BUILD_NAME = f"GIAMSAT_OT_{APP_VERSION}"
 DIST_DIR = os.path.join(PROJECT_DIR, "dist", BUILD_NAME)
 FINAL_BUNDLE_DIR = os.path.join(PROJECT_DIR, "SCADA_OFFLINE_EXE")
 
@@ -22,6 +23,7 @@ def run_command(cmd):
     return True
 
 def main():
+    os.chdir(PROJECT_DIR)
     print("=== SCADA Monitor Offline Bundle Creator ===")
     
     # 1. Check if PyInstaller is available
@@ -70,7 +72,7 @@ def main():
     
     # Copy the dist folder to the final bundle dir
     # Note: PyInstaller with --onedir puts the app in dist/<name>/
-    src_folder = os.path.join("dist", "CANH_BAO_OT_v4")
+    src_folder = DIST_DIR
     if not os.path.exists(src_folder):
         # Check dist contents if name is different
         if os.path.exists("dist"):
@@ -114,7 +116,7 @@ echo  [*] Dang khoi dong ung dung...
 echo.
 
 :: Run the main executable
-start "" "GIAMSAT_OT_2.0.exe"
+start "" "GIAMSAT_OT_{APP_VERSION}.exe"
 
 echo  [OK] Ung dung da duoc kich hoat.
 exit

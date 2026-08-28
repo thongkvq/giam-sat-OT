@@ -33,6 +33,7 @@ except ImportError:
 # Số event tối đa emit ra UI trong 1 lần poll (tránh flood)
 _MAX_NEW_EVENTS_PER_POLL = 20
 _MAX_FINGERPRINTS = 5000
+_MAX_PENDING_EVENTS = 10000
 
 
 # ─── Cấu hình SolarWinds mặc định (KHÔNG chứa credentials) ──────────────────
@@ -88,6 +89,8 @@ class SolarWindsScraper:
         self.on_status_change = on_status_change
 
         self._last_event_order = deque()
+        self._pending_events = deque()
+        self._pending_event_ids: set = set()
         self._stop_event  = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._is_running  = False
@@ -104,18 +107,28 @@ class SolarWindsScraper:
         self.config.update(new_config)
         print(f"[Scraper] Đã cập nhật cấu hình: url={self.config.get('url')}")
 
+    def update_poll_interval(self, seconds: int):
+        """Cập nhật chu kỳ quét trong khi scraper đang chạy."""
+        self.config["poll_interval"] = max(2, int(seconds))
+
     def start(self):
         """Bắt đầu poll loop trong background thread."""
-        if self._is_running:
-            return
+        if self._thread and self._thread.is_alive():
+            if self._is_running and not self._stop_event.is_set():
+                return True
+            self._set_status("stopping: phiên giám sát cũ chưa dừng hẳn")
+            return False
+        self._is_running = False
         if not _playwright_available:
             self._set_status("error: playwright chưa được cài đặt")
-            return
+            return False
 
         self._stop_event.clear()
         self._is_first_poll = True   # Reset warm-up flag mỗi khi start lại
         self._last_event_ids.clear() # Reset fingerprint cache
         self._last_event_order.clear()
+        self._pending_events.clear()
+        self._pending_event_ids.clear()
         self._thread = threading.Thread(
             target=self._run_loop,
             daemon=True,
@@ -123,12 +136,12 @@ class SolarWindsScraper:
         )
         self._thread.start()
         self._is_running = True
+        return True
 
     def stop(self):
         """Dừng poll loop."""
         self._stop_event.set()
-        self._is_running = False
-        self._set_status("stopped")
+        self._set_status("stopping")
 
     def is_running(self) -> bool:
         return self._is_running and not self._stop_event.is_set()
@@ -169,6 +182,7 @@ class SolarWindsScraper:
                 self._stop_event.wait(timeout=wait)
 
         self._is_running = False
+        self._set_status("stopped")
 
     def _run_playwright_session(self):
         """Một phiên Playwright đầy đủ: launch → login → poll loop."""
@@ -209,20 +223,20 @@ class SolarWindsScraper:
                 while not self._stop_event.is_set():
                     try:
                         events = self._scrape_events(page, events_url)
-                        new_events = self._deduplicate(events)
 
                         if self._is_first_poll:
-                            count = len(new_events)
+                            indexed_events = self._deduplicate(events)
+                            count = len(indexed_events)
                             self._is_first_poll = False
                             self._set_status(f"🟢 Đã kết nối SolarWinds — bỏ qua {count} event cũ, bắt đầu theo dõi")
                             print(f"[Scraper] Warm-up: đã lập chỉ mục {count} event cũ, chỉ theo dõi event MỚI từ bây giờ.")
                         else:
-                            if new_events:
-                                batch = new_events[:_MAX_NEW_EVENTS_PER_POLL]
-                                if len(new_events) > _MAX_NEW_EVENTS_PER_POLL:
-                                    print(f"[Scraper] Cảnh báo: {len(new_events)} events mới, chỉ emit {_MAX_NEW_EVENTS_PER_POLL} đầu tiên.")
-                                if self.on_events:
-                                    self.on_events(batch)
+                            self._enqueue_new_events(events)
+                            batch = self._take_pending_events(_MAX_NEW_EVENTS_PER_POLL)
+                            if batch and self.on_events:
+                                self.on_events(batch)
+                            if self._pending_events:
+                                print(f"[Scraper] Còn {len(self._pending_events)} event trong hàng đợi, sẽ phát ở lần quét tiếp theo.")
 
                     except Exception as poll_err:
                         print(f"[Scraper] Lỗi poll: {poll_err}")
@@ -470,16 +484,56 @@ class SolarWindsScraper:
         """Lọc ra các event chưa thấy trong phiên làm việc này."""
         new_events = []
         for ev in events:
-            # Tạo fingerprint từ time + node + 60 ký tự đầu message
-            fingerprint = f"{ev.get('time','')}|{ev.get('node','')}|{ev.get('message','')[:60]}"
+            fingerprint = self._event_fingerprint(ev)
             if fingerprint not in self._last_event_ids:
-                self._last_event_ids.add(fingerprint)
-                self._last_event_order.append(fingerprint)
+                self._remember_fingerprint(fingerprint)
                 new_events.append(ev)
 
-            # Giữ set ở kích thước hợp lý (5000 fingerprints)
-            if len(self._last_event_order) > _MAX_FINGERPRINTS:
-                stale = self._last_event_order.popleft()
-                self._last_event_ids.discard(stale)
-
         return new_events
+
+    @staticmethod
+    def _event_fingerprint(event: dict) -> str:
+        """Tạo khóa ổn định cho một dòng event SolarWinds."""
+        return f"{event.get('time','')}|{event.get('node','')}|{event.get('message','')[:60]}"
+
+    def _remember_fingerprint(self, fingerprint: str):
+        self._last_event_ids.add(fingerprint)
+        self._last_event_order.append(fingerprint)
+        while len(self._last_event_order) > _MAX_FINGERPRINTS:
+            stale = self._last_event_order.popleft()
+            self._last_event_ids.discard(stale)
+
+    def _enqueue_new_events(self, events: list[dict]):
+        """Đưa event mới vào hàng đợi để không mất khi một poll vượt giới hạn batch."""
+        for event in events:
+            fingerprint = self._event_fingerprint(event)
+            if fingerprint in self._last_event_ids or fingerprint in self._pending_event_ids:
+                continue
+            self._pending_events.append((fingerprint, event))
+            self._pending_event_ids.add(fingerprint)
+
+        # Không raise ở đây: raise sẽ bay lên _run_playwright_session, đóng browser
+        # context và buộc toàn phiên phải đăng nhập lại — nếu backlog cứ lặp lại,
+        # scraper sẽ rơi vào crash-loop (mất kết nối liên tục) đúng vào lúc đang
+        # dồn cảnh báo, tức là mất cảnh báo nặng hơn. Thay vào đó bỏ các event CŨ
+        # NHẤT trong hàng đợi (đã chờ lâu nhất) để giữ chỗ cho cảnh báo mới hơn.
+        dropped = 0
+        while len(self._pending_events) > _MAX_PENDING_EVENTS:
+            stale_fp, _ = self._pending_events.popleft()
+            self._pending_event_ids.discard(stale_fp)
+            dropped += 1
+        if dropped:
+            print(
+                f"[Scraper] ⚠️ Hàng đợi vượt {_MAX_PENDING_EVENTS} event; "
+                f"đã bỏ {dropped} event cũ nhất để tránh crash-loop mất cảnh báo mới."
+            )
+
+    def _take_pending_events(self, limit: int) -> list[dict]:
+        """Lấy một batch khỏi hàng đợi và chỉ lúc này mới đánh dấu đã phát."""
+        batch = []
+        while self._pending_events and len(batch) < max(1, int(limit)):
+            fingerprint, event = self._pending_events.popleft()
+            self._pending_event_ids.discard(fingerprint)
+            self._remember_fingerprint(fingerprint)
+            batch.append(event)
+        return batch
