@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Báo cáo kiểm tra Giám sát OT</title>
+<style>
+:root{
+  --bg:#f5f6f8; --card:#ffffff; --ink:#15181d; --sub:#59616d; --line:#dfe3e8;
+  --s1:#b42318; --s1bg:#fde8e6; --s2:#b54708; --s2bg:#fdefd9; --s3:#175cd3; --s3bg:#e3edfd; --s4:#475467; --s4bg:#eceef1;
+  --ok:#067647; --okbg:#dcf5e7; --code:#eef0f3;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#0f1115; --card:#181b21; --ink:#eceef1; --sub:#9aa3af; --line:#2a2f38;
+    --s1:#ff8a80; --s1bg:#3a1513; --s2:#ffb966; --s2bg:#3a2609; --s3:#8ab4ff; --s3bg:#13253f; --s4:#b3bac4; --s4bg:#262a31;
+    --ok:#5fd39a; --okbg:#0f2f21; --code:#22262d;
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Segoe UI",system-ui,sans-serif}
+main{max-width:1120px;margin:0 auto;padding:28px 16px 64px}
+h1{font-size:26px;margin:0 0 4px}
+h2{font-size:19px;margin:40px 0 12px;padding-top:8px;border-top:1px solid var(--line)}
+h3{font-size:15px;margin:22px 0 8px}
+p{margin:8px 0}
+.sub{color:var(--sub)}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:12.5px Consolas,monospace;word-break:break-word}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;border-left:5px solid var(--c)}
+.tile b{display:block;font-size:30px;line-height:1.1}
+.tile span{color:var(--sub);font-size:13px}
+.tag{display:inline-block;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:999px;white-space:nowrap}
+.t1{color:var(--s1);background:var(--s1bg)} .t2{color:var(--s2);background:var(--s2bg)}
+.t3{color:var(--s3);background:var(--s3bg)} .t4{color:var(--s4);background:var(--s4bg)}
+.v-run{color:var(--ok);background:var(--okbg)} .v-read{color:var(--s4);background:var(--s4bg)}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:820px}
+th,td{text-align:left;vertical-align:top;padding:10px 10px;border-bottom:1px solid var(--line)}
+th{font-size:12px;color:var(--sub);font-weight:600;text-transform:uppercase;letter-spacing:.03em}
+td.id{font-weight:700;white-space:nowrap}
+td .why{color:var(--sub);margin-top:3px}
+td.loc{font-size:12.5px;min-width:190px}
+ul{margin:6px 0;padding-left:20px} li{margin:4px 0}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.phase{border-left:4px solid var(--c);padding-left:14px;margin:14px 0}
+.phase h3{margin:0 0 4px}
+/* mockup */
+.mock{background:var(--card);border:1px dashed var(--line);border-radius:12px;padding:14px}
+.health{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.chip{border:1px solid var(--line);border-radius:8px;padding:8px 10px;border-left:5px solid var(--c)}
+.chip b{display:block;font-size:13px} .chip span{font-size:12px;color:var(--sub)}
+.mgrid{display:grid;grid-template-columns:1.25fr 1fr;gap:12px;margin-top:12px}
+.pane{border:1px solid var(--line);border-radius:8px;padding:10px}
+.pane h4{margin:0 0 8px;font-size:12px;color:var(--sub);text-transform:uppercase;letter-spacing:.03em}
+.row{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line);font-size:13px}
+.row:last-child{border-bottom:0}
+.btn{font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:2px 8px;color:var(--sub)}
+svg text{font:11px "Segoe UI",sans-serif;fill:var(--sub)}
+@media (max-width:760px){.tiles,.health{grid-template-columns:1fr 1fr}.cols,.mgrid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+
+<h1>Báo cáo kiểm tra: Giám sát mạng OT (SolarWinds + Vision SDH)</h1>
+<p class="sub">Ngày 11/10/2026 · nhánh <code>main</code> tại <code>2ed2e7f</code> · bản ghi trong mã: v1.5</p>
+
+<div class="card">
+<p><b>Kết luận.</b> Ứng dụng chạy được và 17 test hiện có đều qua, nhưng có 6 lỗi làm cho việc cảnh báo <b>có thể im lặng trong khi màn hình vẫn báo xanh</b>, hoặc làm mất dữ liệu và lộ mật khẩu. Nên sửa nhóm này trước khi tin dùng cho ca trực.</p>
+<p>Ba điểm cần biết ngay:</p>
+<ul>
+<li><b>Mất giám sát mà không ai biết.</b> Đóng nhầm cửa sổ Edge, hết phiên đăng nhập SolarWinds, hoặc cửa sổ SDH bị thu nhỏ hay bị che: ứng dụng vẫn hiện "Đã kết nối" và "Bình thường".</li>
+<li><b>ACK sự cố SDH không giữ được.</b> Sau khi bấm ACK, tuyến đó bị báo lại sau khoảng hai lượt quét.</li>
+<li><b>Mật khẩu SolarWinds dạng chữ rõ nằm trong các bản phát hành.</b> File <code>.env</code> được đóng kèm vào thư mục bản build. Nên đổi mật khẩu tài khoản SolarWinds đó.</li>
+</ul>
+</div>
+
+<div class="card" style="margin-top:14px;border-left:5px solid var(--ok)">
+<p><b>Cập nhật 13:05 cùng ngày: đợt vá đầu tiên đã làm xong, chưa commit.</b> Bộ test tăng từ 17 lên 38 và đều qua trên Windows.</p>
+<ul>
+<li><b>Đã sửa và có test:</b> B01, B03, B06, B09, B10, B12, B15, B16, B19; riêng B04 mới xong hai phần (lỗi phân tích không còn bị coi là phục hồi, cửa sổ SDH bị đóng hoặc thu nhỏ thì báo động và ngừng chụp vùng cũ).</li>
+<li><b>Đã sửa, chưa có test:</b> B02 (vòng nhận sự kiện luôn tự hẹn lại); B05 phần build (spec và script không còn đóng <code>.env</code>).</li>
+<li><b>Vẫn còn nguyên:</b> phần B04 về cửa sổ khác che lên và ứng dụng tự bắt màu đỏ của chính nó; B05 phần file <code>.env</code> đang nằm trong các bản build cũ và việc đổi mật khẩu; các lỗi còn lại trong danh sách.</li>
+<li><b>Chưa kiểm được:</b> các thay đổi ở scraper và Vision mới chạy bằng đối tượng giả, chưa chạy với SolarWinds, Edge và cửa sổ SDH thật.</li>
+<li><b>Mới thấy thêm (B31, chưa sửa):</b> mỗi lượt quét chỉ đọc lại trang đang mở, không tải lại. Nếu đúng, sự kiện mới chỉ hiện khi trang SolarWinds tự làm mới, nên chu kỳ quét trong cài đặt không có tác dụng thật. Cần thử trên SolarWinds thật.</li>
+<li><b>Thay đổi thư mục:</b> sáu thư mục bản build (<code>portable_build</code>, <code>GiamSat_OT</code>, <code>GIAMSAT_OT_2.0_DIST</code>, <code>nuitka_dist</code>, <code>nuitka_dist2</code>, <code>playwright_browsers</code>) đã được dời vào <code>build/</code>. Các đường dẫn bản build ghi ở phần dưới là vị trí trước khi dời.</li>
+</ul>
+</div>
+
+<div class="card" style="margin-top:14px;border-left:5px solid var(--ok)">
+<p><b>Cập nhật 15:45 cùng ngày: âm thanh và khung sự cố, chưa commit.</b> Bộ test hiện có 78 bài, đều qua trên Windows.</p>
+<ul>
+<li><b>Âm thanh (B08, B21 đã sửa).</b> Mọi lệnh phát và dừng chạy trên một luồng riêng, nên nút TẮT CHUÔNG, ESC và ACK tắt được còi. Còi bật hay tắt theo đúng danh sách sự cố nghiêm trọng chưa xác nhận của giao diện. Một lượt có nhiều event chỉ phát một chuỗi cảnh báo và đọc một câu tóm tắt, ví dụ "2 nodes down. 5 interfaces down.".</li>
+<li><b>Khung sự cố đang diễn ra.</b> Giữ ở cột trái như giao diện cũ, kiểu dòng như cũ. Cột trái rộng tối thiểu 420 px (trước khoảng 300 px ở cửa sổ 1280 px) và danh sách kéo dài xuống tới đáy thẻ thay vì cao cố định 170 px: hiện 9 dòng ở cửa sổ 1880×1000, 5 dòng ở 1280×820, còn lại cuộn. Ảnh: <code>reports/giao-dien-khung-su-co-2026-10-11.png</code>.</li>
+<li><b>Đã thử thật trên Windows:</b> giao diện thật cùng bộ phát thật ở âm lượng 0, qua 10 bước (loạt 20 event, ACK lẻ, phục hồi, tắt chuông, sự cố mới, xác nhận tất cả). Chạy lại bằng <code>python tools/thu_am_thanh_im_lang.py</code>.</li>
+<li><b>Chưa thử được:</b> chưa nghe tiếng thật ra loa, và giọng đọc chưa chạy vì máy kiểm tra không có <code>pyttsx3</code>.</li>
+<li><b>Dọn dẹp:</b> đã xoá bốn thư mục bản build cũ (khoảng 1,2 GB). Bản build cuối còn trong <code>GiamSat_OT.rar</code>.</li>
+</ul>
+</div>
+
+<div class="card" style="margin-top:14px;border-left:5px solid var(--ok)">
+<p><b>Cập nhật 16:30 cùng ngày: kiểm tra lại toàn bộ và bố trí lại khung cài đặt, chưa commit.</b> Bộ test hiện có 79 bài, đều qua trên Windows.</p>
+<ul>
+<li><b>B31 là lỗi thật và đã sửa.</b> Thử scraper bằng Edge thật với một trang SolarWinds giả trên máy: trước khi sửa, trang chỉ được tải 1 lần trong 34 giây và không sự kiện mới nào được phát ra. Sau khi sửa (mỗi lượt quét tải lại trang): 13 lần tải, sự kiện mới ra đúng thứ tự, hết phiên thì báo đỏ và tự đăng nhập lại.</li>
+<li><b>Khung cài đặt.</b> Có tiêu đề theo tab và nút đóng, chia nhóm, rãnh thanh trượt nhìn thấy được, giá trị nằm cạnh tên mục. Tab Âm thanh mỗi loại một hàng và có nút nghe thử. Tab Vision bỏ ô trùng (B16). Tab Bộ lọc đổi nhãn và có dòng cảnh báo khi đang chỉ giám sát một số trạm (B17). Tab SolarWinds lấy địa chỉ và chu kỳ quét từ cấu hình, hiện trạng thái thật (một phần B07). Ảnh trong <code>reports/anh-cai-dat/</code>.</li>
+<li><b>Vẫn chưa làm:</b> lưu cài đặt xuống đĩa (B14), chọn chế độ đăng nhập (phần còn lại của B07), và các lỗi khác chưa đánh dấu đã sửa ở trên.</li>
+</ul>
+</div>
+
+<div class="card" style="margin-top:14px;border-left:5px solid var(--ok)">
+<p><b>Cập nhật 17:40 cùng ngày: Vision SDH báo một lần rồi cô lập tuyến, chưa commit.</b> 87 test qua trên máy không có OpenCV (12 bài OpenCV tự bỏ qua); chạy kèm OpenCV thì 99 bài đều qua.</p>
+<ul>
+<li><b>Cách báo động mới.</b> Mỗi tuyến đứt báo đúng một lần (sau khi thấy 2 lượt quét liên tiếp) rồi bị cô lập suốt thời gian còn đứt. Chỉ báo tiếp khi tuyến đó đã phục hồi (hết đỏ 3 lượt liên tiếp) rồi đứt lại, hoặc khi một tuyến khác đứt. Bỏ hẳn việc báo lại theo thời gian và ô cài đặt tương ứng.</li>
+<li><b>Lỗi nặng tìm thấy khi mô phỏng (đã sửa).</b> Hai tuyến đỏ chạm hoặc cắt nhau, ví dụ một node rớt làm mọi tuyến nối vào nó đỏ lên, bị gộp thành một khối rồi bị loại: không báo gì, kèm một sự kiện "phục hồi" giả. Nhận dạng giờ tách theo từng đường thẳng.</li>
+<li><b>Báo giả đã chặn:</b> tuyến bị che một phần, bị nhãn đè lên, bản đồ xê dịch vài pixel, đốm đỏ nháy một lượt, và các dòng chữ (kể cả chữ không đỏ, do viền ClearType có ánh đỏ).</li>
+<li><b>Ảnh sự cố:</b> chỉ lưu một ảnh cho mỗi báo động mới, không còn lưu mỗi lượt quét.</li>
+<li><b>Đã thử trên ảnh chụp bản đồ SDH thật</b> do người dùng cung cấp (ảnh không lưu trong dự án): lúc bình thường không báo gì, dù có 10 biểu tượng node viền đỏ, một vùng đỏ sẫm và nhiều nhãn chữ; tuyến đứt thật được nhận đúng một tuyến; đứt, lành, đứt lại cho 2 báo động và 1 phục hồi. Độ dài tuyến tối thiểu mặc định hạ từ 70 xuống 40 px, vì ở 70 px các tuyến ngắn khoảng 60 px trên bản đồ thật bị bỏ sót; thêm bộ lọc cạnh của biểu tượng node viền đỏ.</li>
+<li><b>Còn hạn chế:</b> tuyến rất ngắn, lộ ra dưới khoảng 40 px giữa hai biểu tượng, vẫn không nhận được vì dài ngang cạnh biểu tượng node. Một khung chữ nhật viền đỏ lớn (dài hơn 90 px) vẫn bị nhận thành tuyến. Chưa chạy trực tiếp trên cửa sổ VNC đang hoạt động; chạy lại bài thử bằng <code>python tools/thu_vision_sdh_gia_lap.py</code> (cần opencv-python).</li>
+</ul>
+</div>
+
+<div class="tiles">
+  <div class="tile" style="--c:var(--s1)"><b>6</b><span>Nghiêm trọng: bỏ sót cảnh báo, mất log, lộ mật khẩu</span></div>
+  <div class="tile" style="--c:var(--s2)"><b>12</b><span>Cao: cảnh báo sai, còi lệch, cấu hình không có tác dụng</span></div>
+  <div class="tile" style="--c:var(--s3)"><b>10</b><span>Trung bình: dữ liệu, bảo mật, vận hành dài ngày</span></div>
+  <div class="tile" style="--c:var(--s4)"><b>2</b><span>Thấp: giao diện gây hiểu nhầm, mã thừa</span></div>
+</div>
+
+<p class="sub"><b>Cách kiểm tra.</b> Đọc toàn bộ mã của ứng dụng chính (khoảng 7.000 dòng: scraper, Vision, bộ lọc, âm thanh, ghi log, mã hoá, giao diện), chạy bộ test, rồi viết script thử riêng để tái hiện từng lỗi nghi ngờ.
+Nhãn <span class="tag v-run">Đã tái hiện</span> nghĩa là lỗi xuất hiện khi chạy thử; <span class="tag v-read">Đọc mã</span> nghĩa là kết luận từ việc đọc mã, chưa chạy.</p>
+<p class="sub"><b>Chưa kiểm tra được.</b> Chưa chạy giao diện thật, chưa kết nối SolarWinds thật, chưa thấy ảnh bản đồ SDH thật (3 ảnh debug mở thử trong <code>logs/</code> đều chụp chính cửa sổ ứng dụng). Chế độ OpenCV, là chế độ mặc định của Vision, chưa chạy được vì máy này thiếu <code>opencv-python</code> và <code>.venv</code> của dự án trỏ tới Python của máy khác. Các thư mục phụ <code>evn_alert_center/</code>, <code>deployment_kit/</code>, <code>roi_selector.py</code> chỉ xem lướt.</p>
+
+<h2>1. Danh sách lỗi</h2>
+
+<h3><span class="tag t1">Nghiêm trọng</span></h3>
+<div class="card scroll"><table>
+<tr><th>Mã</th><th>Vấn đề và hậu quả</th><th>Vị trí</th><th>Kiểm chứng</th></tr>
+<tr><td class="id">B01</td><td><b>Scraper nuốt mọi lỗi và vẫn báo "Đã kết nối".</b>
+<div class="why">Hàm quét bắt hết ngoại lệ rồi trả về danh sách rỗng. Khi cửa sổ Edge bị đóng, phiên SolarWinds hết hạn hoặc trang lỗi, mỗi lượt quét trả về 0 sự kiện và trạng thái vẫn xanh. Đoạn tự tải lại trang ở vòng ngoài vì thế không bao giờ chạy.</div></td>
+<td class="loc"><code>scraper/solarwinds_scraper.py:479</code>, <code>:241</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+<tr><td class="id">B02</td><td><b>Một ngoại lệ là vòng nhận sự kiện của giao diện dừng hẳn.</b>
+<div class="why">Vòng lặp 100 ms lấy sự kiện từ scraper và Vision không có try/finally. Nếu một lần vẽ dòng hay ghi log ném lỗi, vòng lặp không tự hẹn lại: từ đó không cảnh báo nào lên màn hình hay ra loa nữa, trong khi các luồng nền vẫn chạy.</div></td>
+<td class="loc"><code>ui_dashboard.py:1423</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B03</td><td><b>ACK sự cố SDH bị mất sau khoảng hai lượt quét.</b>
+<div class="why">Cụm đã ACK không được loại khỏi danh sách "cụm đã biến mất", nên ngay lượt sau nó bị coi là đã phục hồi, xoá ACK, rồi lượt kế tiếp bị coi là cụm mới và hú còi lại. Thử: 1 cảnh báo, ACK, quét 4 lần cùng vị trí thì ra cảnh báo thứ 2 và danh sách ACK rỗng.</div></td>
+<td class="loc"><code>scraper/vision_monitor.py:709</code>, <code>:743</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+<tr><td class="id">B04</td><td><b>Vision bị mù mà không báo, và có thể báo "phục hồi" giả.</b>
+<div class="why">Khi cửa sổ SDH bị đóng hoặc thu nhỏ, Vision giữ nguyên toạ độ cũ và tiếp tục chụp bất cứ thứ gì đang nằm ở đó. Vision chụp màn hình nên cửa sổ khác che lên cũng bị chụp thay. Lỗi trong lúc phân tích ảnh được trả về như "không có màu đỏ": ba lần liên tiếp là phát sự kiện phục hồi. Ảnh trong <code>logs/</code> cho thấy ứng dụng từng bắt chính nút đỏ và chữ đỏ của nó thành "tuyến đứt".</div></td>
+<td class="loc"><code>vision_monitor.py:507</code>, <code>:558</code>, <code>:682</code>, <code>:750</code></td><td><span class="tag v-run">Đã tái hiện</span> phần lỗi phân tích; phần cửa sổ là <span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B05</td><td><b>Mật khẩu SolarWinds dạng chữ rõ được đóng vào bản phát hành.</b>
+<div class="why">Sau khi mã hoá thành <code>.env.enc</code>, file <code>.env</code> gốc không bị xoá. File spec và script build còn chép <code>.env</code> vào bản build. Hiện <code>.env</code> có mặt trong <code>GiamSat_OT/</code>, <code>GiamSat_OT/_internal/</code> và <code>GIAMSAT_OT_2.0_DIST/</code>. Lớp mật khẩu chủ vì vậy không bảo vệ được gì. File này không nằm trong lịch sử git.</div></td>
+<td class="loc"><code>scada_local_monitor.spec:17</code>, <code>build_offline_dist.py:95</code>, <code>scada_local_monitor.py:184</code></td><td><span class="tag v-run">Đã kiểm tra file</span></td></tr>
+<tr><td class="id">B06</td><td><b>Mỗi lần mở ứng dụng, log SolarWinds bị xoá.</b>
+<div class="why">Hàm dọn log cũ xoá mọi dòng có thời gian không đọc được. Thời gian từ trang SolarWinds (theo chú thích trong mã là dạng "dd/mm/yyyy h:mm CH/SA") không khớp định dạng nào trong danh sách. Thử 4 dòng thì chỉ còn 1 dòng có giây đầy đủ sống sót sau khi mở lại.</div></td>
+<td class="loc"><code>storage/incident_logger.py:306</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+</table></div>
+
+<h3><span class="tag t2">Cao</span></h3>
+<div class="card scroll"><table>
+<tr><th>Mã</th><th>Vấn đề và hậu quả</th><th>Vị trí</th><th>Kiểm chứng</th></tr>
+<tr><td class="id">B07</td><td><b>Địa chỉ SolarWinds, chế độ đăng nhập và chu kỳ quét trong <code>.env.enc</code> không được dùng.</b>
+<div class="why">Ô địa chỉ luôn được điền sẵn một địa chỉ mẫu và nút Bắt đầu lấy giá trị từ ô đó. Chế độ đăng nhập luôn là thủ công vì không có nút chọn, nên tài khoản đã giải mã không bao giờ được dùng. Không giá trị nào được lưu lại, người trực phải gõ lại mỗi lần mở.</div></td>
+<td class="loc"><code>ui_dashboard.py:740</code>, <code>:139</code>, <code>:1374</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B08</td><td><b>Còi có thể không tắt được.</b>
+<div class="why">(a) Giao diện và bộ phát âm thanh giữ hai danh sách "sự cố đang hoạt động" riêng. ACK lẻ một node, rồi node còn lại phục hồi: bộ phát âm vẫn nghĩ còn sự cố nên không tắt còi, còn giao diện thì khoá nút TẮT CHUÔNG. (b) File MP3 được mở từ một luồng phụ, lệnh dừng từ luồng giao diện trả mã lỗi 263 (đã thử trên máy này ở âm lượng 0). Chưa đo được tiếng còi còn kêu hay bị cắt sau khi luồng phụ kết thúc, cần nghe thử trên máy trực.</div></td>
+<td class="loc"><code>ui_dashboard.py:2085</code>, <code>:1739</code>; <code>alerts/audio_alert.py:115</code>, <code>:327</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+<tr><td class="id">B09</td><td><b>Sự kiện được xử lý theo thứ tự mới trước, cũ sau.</b>
+<div class="why">Nếu trang SolarWinds xếp mới nhất lên đầu (mặc định), một node vừa Down rồi Up trong cùng lượt quét sẽ được xử lý Up trước, Down sau: còi kêu cho node đã phục hồi.</div></td>
+<td class="loc"><code>solarwinds_scraper.py:451</code>; <code>ui_dashboard.py:1686</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B10</td><td><b>Lượt quét đầu trống thì toàn bộ sự kiện cũ thành "mới".</b>
+<div class="why">Lượt đầu chỉ dùng để ghi nhớ sự kiện cũ. Nếu lúc đó trang chưa tải xong hoặc lỗi (xem B01), lượt sau phát lại hết sự kiện cũ kèm còi.</div></td>
+<td class="loc"><code>solarwinds_scraper.py:227</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B11</td><td><b>Sự cố lặp lại trong cùng một phút bị bỏ.</b>
+<div class="why">Khoá chống trùng gồm thời gian, node và 60 ký tự đầu của nội dung. Cổng chập chờn Down hai lần trong cùng phút thì lần hai bị coi là trùng.</div></td>
+<td class="loc"><code>solarwinds_scraper.py:495</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+<tr><td class="id">B12</td><td><b>Mất dòng log khi ACK và ghi sự cố xảy ra cùng lúc.</b>
+<div class="why">ACK chạy ở luồng nền theo kiểu đọc cả file, sửa, ghi đè. Dòng mới chen vào giữa bị mất. Thử ghi 400 sự cố trong lúc ACK liên tục: còn 250 đến 255 dòng. Ghi đè cũng không nguyên tử, mất điện giữa chừng là hỏng file.</div></td>
+<td class="loc"><code>incident_logger.py:80</code>, <code>:347</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+<tr><td class="id">B13</td><td><b>Bộ lọc nhận sai một số câu.</b>
+<div class="why">"… is responding again" không được nhận là phục hồi, trong khi "has stopped responding" lại được nhận là Node Down, nên loại sự cố này có thể không bao giờ tự đóng. "Node X is Up. It was Down…" bị xếp thành Node Down. Từ "Port" khớp cả "Transport", "report". Cần đối chiếu với câu chữ thật trên SolarWinds của đơn vị.</div></td>
+<td class="loc"><code>filters/event_filter.py:23</code>, <code>:36</code>, <code>:100</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+<tr><td class="id">B14</td><td><b>Không lưu cấu hình Vision.</b>
+<div class="why">Vùng ROI, cửa sổ đã gắn, ngưỡng, âm lượng đều mất khi đóng ứng dụng. Sau khi máy khởi động lại, SDH không được giám sát cho tới khi có người vẽ lại vùng.</div></td>
+<td class="loc"><code>ui_dashboard.py:1413</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B15</td><td><b>Vision báo động ngay từ một khung hình, và mất một khung là báo lại.</b>
+<div class="why">Không có bước xác nhận qua nhiều khung. Một tuyến đang đứt bị mất dấu đúng một lượt quét (con trỏ chuột, bản đồ vẽ lại) sẽ bị coi là phục hồi rồi báo lại như tuyến mới.</div></td>
+<td class="loc"><code>vision_monitor.py:724</code>, <code>:743</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+<tr><td class="id">B16</td><td><b>Hai ô cài đặt điều khiển cùng một giá trị.</b>
+<div class="why">Thanh trượt "thời gian cô lập" và ô "thời gian báo lại" cùng ghi vào một biến, và hàm đặt giá trị bị định nghĩa hai lần. Kéo thanh trượt về 0 thì mỗi lượt quét phát một cảnh báo (5 lượt, 5 cảnh báo).</div></td>
+<td class="loc"><code>vision_monitor.py:215</code>, <code>:246</code>; <code>ui_dashboard.py:950</code>, <code>:996</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+<tr><td class="id">B17</td><td><b>Nhãn Whitelist nói ngược với cách nó hoạt động.</b>
+<div class="why">Gợi ý ghi "Trạm luôn được giữ lại", nhưng khi danh sách có ít nhất một trạm thì mọi trạm khác bị loại. Thêm một trạm vào là vô tình tắt cảnh báo của toàn bộ phần còn lại.</div></td>
+<td class="loc"><code>ui_dashboard.py:1028</code>; <code>event_filter.py:246</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B18</td><td><b>Bản EXE không có file log chương trình.</b>
+<div class="why">Mọi chẩn đoán dùng <code>print</code>, còn bản build tắt cửa sổ console. Khi có sự cố ở máy trực không còn dấu vết nào ngoài file CSV và log âm thanh.</div></td>
+<td class="loc"><code>scada_local_monitor.spec:135</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+</table></div>
+
+<h3><span class="tag t3">Trung bình</span></h3>
+<div class="card scroll"><table>
+<tr><th>Mã</th><th>Vấn đề và hậu quả</th><th>Vị trí</th><th>Kiểm chứng</th></tr>
+<tr><td class="id">B19</td><td><b>Nhầm ngày/tháng với tháng/ngày.</b><div class="why">Thống kê "hôm nay" so khớp cả hai kiểu. Giả lập ngày 10/11: log của ngày 11/10 được tính là hôm nay, và nút ↺ xoá luôn nó.</div></td><td class="loc"><code>incident_logger.py:212</code>, <code>:246</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+<tr><td class="id">B20</td><td><b>Nút ↺ xoá hẳn log trong ngày.</b><div class="why">Với nhật ký vận hành, xoá bằng một lần xác nhận là rủi ro. "Xoá sự kiện" và "Xoá hiển thị" cũng không cập nhật trạng thái còi và khung sự cố đang diễn ra.</div></td><td class="loc"><code>ui_dashboard.py:2155</code>, <code>:2112</code>, <code>:2179</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B21</td><td><b>Sự cố cũ chưa ACK bị coi là đang hoạt động mãi.</b><div class="why">Khi mở ứng dụng, mọi dòng chưa ACK trong 100 dòng gần nhất được nạp lại thành sự cố đang diễn ra. Chỉ cần còn một dòng như vậy là âm báo phục hồi không phát và đèn còi không tự tắt.</div></td><td class="loc"><code>ui_dashboard.py:1667</code>, <code>:1737</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B22</td><td><b>Node đặt tên bằng địa chỉ IP bị gộp thành một.</b><div class="why">Tên node bị xoá phần IP trước khi làm khoá. Hai node khác nhau cho cùng một khoá rỗng: node này phục hồi thì đóng luôn cảnh báo của node kia.</div></td><td class="loc"><code>incident_logger.py:327</code>; <code>ui_dashboard.py:1449</code></td><td><span class="tag v-run">Đã tái hiện</span></td></tr>
+<tr><td class="id">B23</td><td><b>Mật khẩu chủ yếu hơn thiết kế.</b><div class="why">File meta lưu SHA-256 một vòng của mật khẩu, dò nhanh hơn nhiều so với 390.000 vòng PBKDF2 dùng để mã hoá. Đổi mật khẩu ghi muối mới trước khi mã hoá lại, hỏng giữa chừng là không giải mã được. Cho phép đặt mật khẩu mới rỗng, sau đó không bật được giám sát vì ô trống bị coi là huỷ.</div></td><td class="loc"><code>security/config_crypto.py:56</code>, <code>:208</code>; <code>ui_dashboard.py:1359</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B24</td><td><b>Ảnh debug và log âm thanh không được dọn.</b><div class="why">Mỗi lần số cụm thay đổi là lưu một ảnh PNG toàn vùng. Thư mục <code>logs/</code> hiện có 104 ảnh, 30 MB sau ba ngày thử. Chạy liên tục sẽ đầy ổ.</div></td><td class="loc"><code>vision_monitor.py:672</code>; <code>audio_alert.py:422</code></td><td><span class="tag v-run">Đã kiểm tra file</span></td></tr>
+<tr><td class="id">B25</td><td><b>Khởi động và đóng ứng dụng thiếu bảo vệ.</b><div class="why">Thiếu thư viện thì chương trình sập trước khi hiện hộp thông báo. Không chặn chạy hai bản cùng lúc. Bấm X là thoát ngay, không hỏi. Chưa chặn máy ngủ.</div></td><td class="loc"><code>scada_local_monitor.py:139</code>, <code>:196</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B26</td><td><b>Trình duyệt chạy với các cờ hạ bảo mật.</b><div class="why"><code>--no-sandbox</code> và <code>--disable-web-security</code> không cần cho việc đọc trang. Khi thoát ứng dụng, luồng scraper bị ngắt giữa chừng nên có thể để lại tiến trình Edge và thư mục tạm chứa phiên đăng nhập.</div></td><td class="loc"><code>solarwinds_scraper.py:200</code>, <code>:141</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B27</td><td><b>Không biết tuyến SDH nào bị đứt.</b><div class="why">Mọi tuyến dùng chung tên "Tuyến Truyền Dẫn (SDH)", nên khung sự cố chỉ có một dòng cho tất cả và file CSV không phân biệt được. CSV cũng không lưu tên cổng của sự cố Interface.</div></td><td class="loc"><code>vision_monitor.py:781</code>; <code>incident_logger.py:15</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B28</td><td><b>Cảnh báo "treo ROI" dựa trên việc ảnh không đổi.</b><div class="why">Bản đồ SDH lúc bình thường vốn đứng yên, nên mặc định 6 lượt quét (30 giây) sẽ báo treo giả, trừ khi trong vùng có đồng hồ hay thứ gì chuyển động.</div></td><td class="loc"><code>vision_monitor.py:464</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+</table></div>
+
+<h3><span class="tag t4">Thấp</span></h3>
+<div class="card scroll"><table>
+<tr><th>Mã</th><th>Vấn đề và hậu quả</th><th>Vị trí</th><th>Kiểm chứng</th></tr>
+<tr><td class="id">B29</td><td><b>Giao diện có các chỉ báo và nút không thật.</b><div class="why">"TRỰC TUYẾN" màu xanh ngay khi mở dù chưa kết nối. Dòng "ĐÃ KẾT NỐI" trong cài đặt là chữ cố định. Hai nút phân trang không làm gì. Hai nút nhận diện cửa sổ làm cùng một việc. Nút định vị vùng SDH vẫn bị khoá sau khi dừng bằng nút tổng.</div></td><td class="loc"><code>ui_dashboard.py:184</code>, <code>:757</code>, <code>:713</code>, <code>:506</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+<tr><td class="id">B30</td><td><b>Mã thừa và tài liệu lệch.</b><div class="why">Nhiều hàm không còn được gọi, một hàm sẽ lỗi nếu gọi. Có ba bản giao diện song song (chính, <code>deployment_kit/</code>, <code>evn_alert_center/</code>). <code>TODO.md</code> ghi v2.0 trong khi mã là v1.5. <code>requirements.txt</code> không ghim phiên bản và có thư viện không dùng. Chế độ OpenCV chưa có test nào.</div></td><td class="loc"><code>ui_dashboard.py:2405</code>, <code>:2189</code>; <code>ui_dialogs.py:94</code></td><td><span class="tag v-read">Đọc mã</span></td></tr>
+</table></div>
+
+<h2>2. Giải pháp nâng độ ổn định, xử lý và khôi phục sự cố</h2>
+
+<div class="phase" style="--c:var(--s1)">
+<h3>Đợt 0. Làm ngay (không cần đổi kiến trúc)</h3>
+<ul>
+<li><b>Mật khẩu (B05).</b> Đổi mật khẩu tài khoản SolarWinds. Bỏ <code>.env</code> khỏi spec và script build, xoá <code>.env</code> ngay sau khi mã hoá thành công, xoá nó khỏi các thư mục bản build và file nén cũ.</li>
+<li><b>Log (B06).</b> Dòng nào không đọc được thời gian thì giữ lại. Chuẩn hoá thời gian về một định dạng duy nhất ngay lúc nhận sự kiện.</li>
+<li><b>Vòng nhận sự kiện (B02).</b> Bọc try/finally để luôn hẹn lại, ghi lỗi ra file.</li>
+<li><b>Scraper (B01).</b> Không nuốt lỗi: lỗi quét phải đi tới đoạn tải lại trang và mở lại phiên. Nhận biết trang đăng nhập và cửa sổ bị đóng.</li>
+<li><b>ACK SDH (B03).</b> Loại cụm đã ACK khỏi danh sách "biến mất", thêm test cho trường hợp này.</li>
+</ul>
+</div>
+
+<div class="phase" style="--c:var(--s2)">
+<h3>Đợt 1. Một nơi duy nhất quản lý trạng thái sự cố</h3>
+<ul>
+<li><b>Bộ quản lý sự cố.</b> Gom hai danh sách "đang hoạt động" của giao diện và âm thanh thành một, với vòng đời rõ ràng: Mới, Đã ACK, Đã phục hồi, Đã đóng. Giao diện, còi, khung ghim và log đều đọc từ đây. Xử lý được B08, B09, B21, B22.</li>
+<li><b>Âm thanh trên một luồng riêng.</b> Mọi lệnh phát và dừng đi qua một hàng đợi tới đúng một luồng, để lệnh dừng luôn có tác dụng (B08).</li>
+<li><b>Sắp sự kiện theo thời gian</b> trước khi xử lý, và thêm số thứ tự xuất hiện vào khoá chống trùng (B09, B11).</li>
+<li><b>Lưu trữ.</b> Chuyển CSV sang SQLite, hoặc ít nhất ghi qua file tạm rồi đổi tên và giữ khoá suốt chu trình đọc, sửa, ghi (B12). Thêm cột đối tượng (tên tuyến, tên cổng). Thay "xoá" bằng "ẩn" (B20).</li>
+<li><b>Bộ lọc.</b> Lấy một mẫu câu sự kiện thật từ SolarWinds của đơn vị làm bộ test, rồi sửa các mẫu nhận dạng theo đó (B13). Sửa nhãn Whitelist (B17).</li>
+</ul>
+</div>
+
+<div class="phase" style="--c:var(--s3)">
+<h3>Đợt 2. Tự phát hiện mất giám sát và tự khôi phục</h3>
+<ul>
+<li><b>Nhịp tim cho từng nguồn.</b> SolarWinds, Vision, âm thanh và log mỗi cái ghi lại "lần cuối chạy tốt". Quá ba chu kỳ không có nhịp thì phát cảnh báo "MẤT GIÁM SÁT" bằng âm riêng và tự khởi động lại nguồn đó. Đây là thay đổi quan trọng nhất cho B01, B02, B04.</li>
+<li><b>Tự đăng nhập lại</b> khi phiên hết hạn (chế độ tự động), hoặc báo rõ "cần đăng nhập lại" (chế độ thủ công).</li>
+<li><b>Lưu và khôi phục cấu hình.</b> Một file <code>settings.json</code> cho địa chỉ, chu kỳ, chế độ đăng nhập, vùng ROI, ngưỡng, âm lượng. Mở lại là tiếp tục giám sát như trước (B07, B14).</li>
+<li><b>Log chương trình ra file</b> có xoay vòng, kèm bộ bắt lỗi toàn cục (B18). Dọn ảnh và log theo số ngày và dung lượng (B24).</li>
+<li><b>Vận hành.</b> Chỉ cho chạy một bản, hỏi trước khi thoát, chặn máy ngủ khi đang giám sát, tự chạy cùng Windows (B25).</li>
+</ul>
+</div>
+
+<h2>3. Giám sát SDH cho hiệu quả</h2>
+<p>Phần SDH hiện coi cả vùng ảnh là một khối và tin hoàn toàn vào ảnh chụp màn hình. Sáu thay đổi dưới đây xếp theo mức lợi ích.</p>
+<div class="cols">
+<div class="card"><b>1. Nguồn ảnh đáng tin</b>
+<ul>
+<li>Gắn theo cửa sổ và chụp thẳng nội dung cửa sổ đó, để cửa sổ khác che lên không ảnh hưởng.</li>
+<li>Cửa sổ bị đóng hoặc thu nhỏ thì báo "MẤT NGUỒN ẢNH", không chụp tiếp vùng cũ.</li>
+<li>Loại cửa sổ của chính ứng dụng khỏi ảnh chụp, để nút đỏ của nó không bị nhận là tuyến đứt. Cần thử trên máy trực.</li>
+</ul></div>
+<div class="card"><b>2. Chia vùng theo từng tuyến</b>
+<ul>
+<li>Người trực khoanh và đặt tên từng tuyến, ví dụ "Tuyến A–B".</li>
+<li>Cảnh báo, ACK, khung sự cố và log đều theo tên tuyến (B27).</li>
+<li>Khoanh vùng bỏ qua cho chú giải, biểu tượng node, đồng hồ.</li>
+</ul></div>
+<div class="card"><b>3. Xác nhận qua nhiều khung</b>
+<ul>
+<li>Thấy đỏ ở 2 trong 3 khung mới báo; sạch liên tục vài khung mới coi là phục hồi (B15).</li>
+<li>Lỗi chụp hoặc lỗi phân tích là "không biết", không phải "hết đỏ" (B04).</li>
+</ul></div>
+<div class="card"><b>4. ACK và nhắc lại rõ ràng</b>
+<ul>
+<li>ACK theo từng tuyến, giữ tới khi tuyến đó phục hồi (B03).</li>
+<li>Một ô duy nhất cho "nhắc lại sau bao lâu nếu chưa ACK", tối thiểu 1 phút (B16).</li>
+</ul></div>
+<div class="card"><b>5. Phát hiện phần mềm SDH treo</b>
+<ul>
+<li>Theo dõi một vùng nhỏ có thứ thay đổi đều (đồng hồ, bộ đếm) thay vì cả bản đồ (B28).</li>
+<li>Nếu bản đồ không có vùng nào như vậy thì mặc định tắt chức năng này.</li>
+</ul></div>
+<div class="card"><b>6. Hiệu chỉnh và bằng chứng</b>
+<ul>
+<li>Nút "thử trên ảnh" để chỉnh ngưỡng với ảnh đã lưu mà không cần chờ sự cố thật.</li>
+<li>Vài ảnh bản đồ thật (bình thường và có tuyến đứt) làm bộ test cho chế độ OpenCV.</li>
+<li>Mỗi sự cố lưu một ảnh có khoanh tuyến, mở được từ dòng nhật ký, tự dọn sau 30 ngày.</li>
+</ul></div>
+</div>
+
+<h2>4. Hiển thị trực quan để dễ quản lý</h2>
+<p>Màn hình hiện tại cho biết sự kiện nào đã đến, nhưng không cho biết <b>hệ thống giám sát có đang hoạt động không</b>. Đề xuất bổ sung ba thứ: thanh sức khoẻ, bảng tuyến SDH, và danh sách sự cố đang mở có đồng hồ đếm.</p>
+<div class="mock">
+<p class="sub" style="margin-top:0">Phác thảo đề xuất, số liệu minh hoạ. Không phải giao diện hiện tại.</p>
+<div class="health">
+  <div class="chip" style="--c:var(--ok)"><b>SolarWinds: đang quét</b><span>lần cuối 8 giây trước · 42 dòng</span></div>
+  <div class="chip" style="--c:var(--s1)"><b>Vision SDH: mất nguồn ảnh</b><span>cửa sổ bị thu nhỏ từ 10:42</span></div>
+  <div class="chip" style="--c:var(--ok)"><b>Âm thanh: sẵn sàng</b><span>loa 80% · thử lần cuối 07:00</span></div>
+  <div class="chip" style="--c:var(--ok)"><b>Nhật ký: ghi tốt</b><span>1.284 dòng · còn 52 GB</span></div>
+</div>
+<div class="mgrid">
+  <div class="pane"><h4>Bản đồ SDH theo tuyến</h4>
+    <svg viewBox="0 0 420 170" width="100%" role="img" aria-label="Sơ đồ minh hoạ các tuyến SDH">
+      <line x1="50" y1="40" x2="200" y2="40" stroke="var(--ok)" stroke-width="3"/>
+      <line x1="200" y1="40" x2="360" y2="70" stroke="var(--s1)" stroke-width="4" stroke-dasharray="8 5"/>
+      <line x1="50" y1="40" x2="120" y2="130" stroke="var(--ok)" stroke-width="3"/>
+      <line x1="120" y1="130" x2="360" y2="70" stroke="var(--s2)" stroke-width="3"/>
+      <g fill="var(--card)" stroke="var(--sub)" stroke-width="1.5">
+        <rect x="35" y="28" width="30" height="24" rx="4"/><rect x="185" y="28" width="30" height="24" rx="4"/>
+        <rect x="345" y="58" width="30" height="24" rx="4"/><rect x="105" y="118" width="30" height="24" rx="4"/>
+      </g>
+      <text x="44" y="22">A</text><text x="195" y="22">B</text><text x="355" y="52">C</text><text x="115" y="158">D</text>
+      <text x="245" y="44">B–C: ĐỨT 12 phút</text><text x="215" y="118">D–C: đã ACK</text>
+    </svg>
+  </div>
+  <div class="pane"><h4>Sự cố đang mở</h4>
+    <div class="row"><span><span class="tag t1">ĐỨT</span> Tuyến B–C</span><span>12:05 <span class="btn">ACK</span></span></div>
+    <div class="row"><span><span class="tag t2">ĐÃ ACK</span> Tuyến D–C</span><span>47:30</span></div>
+    <div class="row"><span><span class="tag t1">NODE</span> CORE-SW-01</span><span>03:11 <span class="btn">ACK</span></span></div>
+    <div class="row"><span><span class="tag t3">CỔNG</span> SW-02 / Gi1/0/21</span><span>01:02 <span class="btn">ACK</span></span></div>
+  </div>
+</div>
+</div>
+<ul>
+<li><b>Thanh sức khoẻ</b> luôn ở trên cùng. Khi bất kỳ ô nào đỏ, toàn bộ viền cửa sổ chuyển đỏ và có âm báo riêng, khác tiếng còi sự cố.</li>
+<li><b>Sự cố đang mở</b> tách khỏi nhật ký: mỗi dòng có đồng hồ đếm thời gian, trạng thái và nút ACK tại chỗ. Nhật ký bên dưới chỉ để tra cứu, có phân trang và lọc theo ngày.</li>
+<li><b>Bản đồ SDH</b> vẽ chồng các vùng đã khoanh lên ảnh trực tiếp, tô màu theo trạng thái từng tuyến.</li>
+<li><b>Chữ kèm màu.</b> Mọi trạng thái có cả chữ lẫn màu, để nhìn từ xa hoặc màn hình lệch màu vẫn đọc được.</li>
+<li>Bỏ các chỉ báo cố định và nút không hoạt động (B29).</li>
+</ul>
+
+<h2>5. Thứ tự đề xuất</h2>
+<div class="card scroll"><table>
+<tr><th>Đợt</th><th>Nội dung</th><th>Lỗi được xử lý</th><th>Cách biết đã xong</th></tr>
+<tr><td class="id">0</td><td>Vá khẩn: mật khẩu, log, vòng sự kiện, scraper nuốt lỗi, ACK SDH</td><td>B01, B02, B03, B05, B06</td><td>Test mới cho từng lỗi đều qua; bản build không còn <code>.env</code></td></tr>
+<tr><td class="id">1</td><td>Bộ quản lý sự cố, âm thanh một luồng, lưu trữ an toàn, bộ lọc theo câu thật</td><td>B08–B13, B17, B19–B22</td><td>Kịch bản Down, ACK, Up cho 2 node chạy đúng; ghi 400 còn đủ 400</td></tr>
+<tr><td class="id">2</td><td>Nhịp tim, tự khôi phục, lưu cấu hình, log file, vận hành</td><td>B04, B07, B14, B18, B24–B26</td><td>Đóng Edge hoặc thu nhỏ cửa sổ SDH: có cảnh báo trong 3 chu kỳ và tự nối lại</td></tr>
+<tr><td class="id">3</td><td>SDH theo tuyến, xác nhận nhiều khung, hiệu chỉnh trên ảnh</td><td>B15, B16, B27, B28</td><td>Bộ ảnh thật cho kết quả đúng; không báo giả khi che hoặc di chuột qua</td></tr>
+<tr><td class="id">4</td><td>Giao diện: thanh sức khoẻ, sự cố đang mở, bản đồ tuyến; dọn mã thừa</td><td>B23, B29, B30</td><td>Người trực nhìn một màn hình biết ngay hệ thống có đang giám sát không</td></tr>
+</table></div>
+
+</main>
+</body>
+</html>

@@ -1,5 +1,6 @@
 # ---- Build Spec (Offline-Ready, Secure) ----
-# Python: .venv (cpython-3.14) — KHONG dung Windows Store Python
+# Python: CPython ban python.org (3.12) — KHONG dung Windows Store Python
+# Build bang:  python build_offline_dist.py
 # Bao gom day du: playwright, cv2, mss, customtkinter, pyttsx3 (Voice TTS)
 # ============================================================
 import os
@@ -14,7 +15,8 @@ from app_version import APP_VERSION
 sys.setrecursionlimit(5000)
 
 BUILD_NAME = f'GIAMSAT_OT_{APP_VERSION}'
-optional_datas = [('.env', '.')] if os.path.exists('.env') else []
+# KHONG dong goi .env (chua mat khau dang ro) vao ban phat hanh.
+optional_datas = []
 
 a = Analysis(
     ['scada_local_monitor.py'],
@@ -24,7 +26,7 @@ a = Analysis(
         # --- Resources (Essential) ---
         ('fonts',  'fonts/'),
         ('assets', 'assets/'),
-        ('filters.json', '.'),
+        ('unnamed.ico', '.'),
     ] + optional_datas + collect_data_files('customtkinter'),
     hiddenimports=[
         # Playwright
@@ -76,10 +78,8 @@ a = Analysis(
         'threading',
         'asyncio',
         'ssl',
-        'certifi',
         'greenlet',
         'dotenv',
-        'python_dotenv',
         # Voice TTS (Windows SAPI - offline)
         'pyttsx3',
         'pyttsx3.drivers',
@@ -95,6 +95,9 @@ a = Analysis(
         # Security / Crypto
         'security',
         'security.config_crypto',
+        'selfcheck',
+        'pythoncom',
+        'win32gui',
         'cryptography',
         'cryptography.fernet',
         'cryptography.hazmat.primitives.kdf.pbkdf2',

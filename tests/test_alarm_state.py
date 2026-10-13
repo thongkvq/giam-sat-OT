@@ -6,13 +6,21 @@ from ui_dashboard import UIScadaMonitor
 
 class FakeAudio:
     def __init__(self):
-        self.triggered = []
+        self.notify_calls = []      # (events, active)
+        self.siren_active = False
 
     def is_muted(self, event_type):
         return False
 
-    def trigger(self, event_type, node="", allow_recovery_sound=True):
-        self.triggered.append((event_type, node))
+    def notify(self, events, active):
+        self.notify_calls.append((list(events), set(active)))
+        self.siren_active = bool(active)
+
+    def sync_active(self, active):
+        self.siren_active = bool(active)
+
+    def kill_switch(self):
+        self.siren_active = False
 
 
 class AlarmStateTests(unittest.TestCase):
@@ -20,32 +28,83 @@ class AlarmStateTests(unittest.TestCase):
         ui = object.__new__(UIScadaMonitor)
         ui._active_critical_alerts = set()
         ui._audio = FakeAudio()
+        ui._siren_active = False
         ui.clear_calls = 0
-        ui._activate_siren_ui = lambda: None
-        ui._clear_siren_ui = lambda: setattr(ui, "clear_calls", ui.clear_calls + 1)
+        ui.activate_calls = 0
+
+        def activate():
+            ui.activate_calls += 1
+            ui._siren_active = True
+
+        def clear():
+            ui.clear_calls += 1
+            ui._siren_active = False
+
+        ui._activate_siren_ui = activate
+        ui._clear_siren_ui = clear
         return ui
 
     def test_recovery_does_not_interrupt_another_active_node(self):
         ui = self.make_ui()
         ui._active_critical_alerts.add(ui._alarm_key(TYPE_NODE, "CORE-01"))
         ui._active_critical_alerts.add(ui._alarm_key(TYPE_NODE, "CORE-02"))
+        ui._siren_active = True
+        ui._audio.siren_active = True
 
         ui._resolve_alarm_node("CORE-01")
         ui._play_sound_windows(TYPE_UP, "CORE-01")
 
         self.assertEqual(len(ui._active_critical_alerts), 1)
-        self.assertEqual(ui._audio.triggered, [(TYPE_UP, "CORE-01")])
+        self.assertEqual(len(ui._audio.notify_calls), 1)
+        events, active = ui._audio.notify_calls[0]
+        self.assertEqual(events, [(TYPE_UP, "CORE-01")])
+        self.assertEqual(len(active), 1)
+        self.assertTrue(ui._siren_active)
         self.assertEqual(ui.clear_calls, 0)
 
     def test_last_recovery_can_play_recovery_sound(self):
         ui = self.make_ui()
         ui._active_critical_alerts.add(ui._alarm_key(TYPE_NODE, "CORE-01"))
+        ui._siren_active = True
+        ui._audio.siren_active = True
 
         ui._resolve_alarm_node("CORE-01")
         ui._play_sound_windows(TYPE_UP, "CORE-01")
 
         self.assertEqual(ui._active_critical_alerts, set())
-        self.assertEqual(ui._audio.triggered, [(TYPE_UP, "CORE-01")])
+        self.assertEqual(len(ui._audio.notify_calls), 1)
+        events, active = ui._audio.notify_calls[0]
+        self.assertEqual(events, [(TYPE_UP, "CORE-01")])
+        self.assertEqual(active, set())
+        self.assertFalse(ui._siren_active)
+        self.assertEqual(ui.clear_calls, 1)
+
+    def test_single_ack_keeps_siren_until_last_alert(self):
+        ui = self.make_ui()
+        first = ui._alarm_key(TYPE_NODE, "CORE-01")
+        second = ui._alarm_key(TYPE_NODE, "CORE-02")
+        ui._active_critical_alerts.update({first, second})
+
+        # Hai node Down → còi hú.
+        ui._notify_audio([(TYPE_NODE, "CORE-01"), (TYPE_NODE, "CORE-02")])
+        self.assertTrue(ui._siren_active)
+        activate_calls = ui.activate_calls
+
+        # Xác nhận node thứ nhất: còi phải giữ nguyên.
+        ui._active_critical_alerts.discard(first)
+        ui._audio.sync_active(set(ui._active_critical_alerts))
+        ui._sync_siren_ui()
+
+        self.assertTrue(ui._siren_active)
+        self.assertEqual(ui.clear_calls, 0)
+        self.assertEqual(ui.activate_calls, activate_calls)
+
+        # Xác nhận node cuối: hết sự cố kêu được → tắt chỉ báo còi.
+        ui._active_critical_alerts.discard(second)
+        ui._audio.sync_active(set(ui._active_critical_alerts))
+        ui._sync_siren_ui()
+
+        self.assertFalse(ui._siren_active)
         self.assertEqual(ui.clear_calls, 1)
 
     def test_interface_pins_are_separate_and_recover_independently(self):

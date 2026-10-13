@@ -36,3 +36,10 @@ vision_debug_orig.png
 *.rar
 *.zip
 *.iso
+
+# Harness delegation (task files, worker logs, project-memory index)
+.delegate/
+.dsh-project-memory/
+
+# Self-check report
+selfcheck.txt

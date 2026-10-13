@@ -17,13 +17,18 @@ from datetime import datetime, timedelta
 # SCADA Dashboard
 
 from ui_style import Style
+import pinned_layout
 
 # Imports local SCADA modules
 from scraper.solarwinds_scraper import SolarWindsScraper
 from filters.event_filter import EventFilter, TYPE_NODE, TYPE_INTERFACE, TYPE_UP
 from alerts.audio_alert import AudioAlert
 from storage.incident_logger import IncidentLogger
-from scraper.vision_monitor import VisionMonitor
+from scraper.vision_monitor import (
+    VisionMonitor,
+    _DEFAULT_FREEZE_SCAN_THRESHOLD as _DEFAULT_FREEZE_SCANS,
+    _DEFAULT_MIN_LINE_LENGTH as _DEFAULT_MIN_LINE,
+)
 from ui_dialogs import MasterPasswordDialog
 import security.config_crypto as crypto
 
@@ -37,6 +42,15 @@ except ImportError:
 
 TYPE_SDH_DOWN = "SDH_DOWN"
 TYPE_SDH_STUCK = "SDH_STUCK"
+
+# Chiều cao khung xem trước (px): thu gọn cụm CÀI ĐẶT thì cao, mở ra thì nhường chỗ.
+# Giá trị mặc định khi mở ứng dụng (người trực chỉnh lại được trong menu cài đặt).
+_DEFAULT_SW_URL = "https://172.31.1.14"
+_DEFAULT_SW_POLL = 20            # giây giữa hai lần tải lại trang SolarWinds
+_PREVIEW_H_COLLAPSED = 240
+_PREVIEW_H_EXPANDED = 150
+# Bản đồ giãn theo bề rộng khung nhưng không chiếm quá phần này của thẻ SDH.
+_PREVIEW_MAX_CARD_SHARE = 0.5
 
 _ALERT_AUDIO_TYPES = (
     (TYPE_NODE, "MẤT KẾT NỐI TRẠM / NODE DOWN"),
@@ -52,6 +66,15 @@ _SETTINGS_TAB_TITLES = {
     "audio": "Âm thanh",
     "vision": "Vision",
     "test": "Kiểm tra",
+}
+
+# Chiều cao khung cài đặt theo từng tab (nội dung dài thì khung cao hơn).
+_SETTINGS_DRAWER_HEIGHT = {
+    "solarwinds": 0.60,
+    "test": 0.66,
+    "audio": 0.78,
+    "vision": 0.88,
+    "filter": 0.68,
 }
 
 # --- Colors ---
@@ -102,10 +125,12 @@ class UIScadaMonitor(ctk.CTkFrame):
 
         # Load credentials từ os.environ (đã được giải mã bởi config_crypto trong RAM)
         _secure_config = {
-            "url":           os.environ.get("SOLARWINDS_URL", ""),
+            "url":           (os.environ.get("SOLARWINDS_URL", "") or "").strip() or _DEFAULT_SW_URL,
             "user":          os.environ.get("SOLARWINDS_USER", ""),
             "password":      os.environ.get("SOLARWINDS_PASS", ""),
-            "poll_interval": int(os.environ.get("POLL_INTERVAL_SECONDS", "30")),
+            # Chu kỳ quét lấy theo mặc định của ứng dụng, không lấy POLL_INTERVAL_SECONDS
+            # trong file cấu hình cũ (đang là 30) để mỗi lần mở không phải chỉnh lại.
+            "poll_interval": _DEFAULT_SW_POLL,
             "login_mode":    os.environ.get("LOGIN_MODE", "auto"),
         }
 
@@ -118,7 +143,6 @@ class UIScadaMonitor(ctk.CTkFrame):
             on_sdh_event=self._on_new_events,
             detection_mode="opencv",
             poll_interval=5,
-            recheck_interval_min=180,
         )
 
         self._siren_active   = False
@@ -127,6 +151,8 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._display_rows   = []         # list widget tương ứng hiển thị
         self._pinned_incidents = {}
         self._pinned_remove_jobs = {}
+        self._pinned_render_w = 0               # bề ngang đã vẽ lần cuối của khung sự cố
+        self._pinned_refresh_suspended = False  # gom nhiều event -> chỉ vẽ lại 1 lần
         self._vision_controls_collapsed = True
         self._blink_state    = False
         self._blink_job      = None
@@ -230,8 +256,7 @@ class UIScadaMonitor(ctk.CTkFrame):
         # 1. Main Work Split (Vision/Settings on LEFT, Table on RIGHT)
         self.work_split = ctk.CTkFrame(self.content_area, fg_color="transparent")
         self.work_split.pack(fill="both", expand=True, pady=(10, 0)) # Reduced top pady
-        # Nhật ký chỉ chiếm khoảng 85% bề ngang cũ để Vision SDH có thêm không gian.
-        self.work_split.grid_columnconfigure(0, weight=55) # Vision SDH
+        self.work_split.grid_columnconfigure(0, weight=55, minsize=420) # Vision SDH
         self.work_split.grid_columnconfigure(1, weight=45) # Realtime event log
         self.work_split.grid_rowconfigure(0, weight=1)
 
@@ -250,6 +275,9 @@ class UIScadaMonitor(ctk.CTkFrame):
         
         self._build_event_tab(self.table_pane)
         # Hidden by default
+
+        # Dải sự cố hiện đúng trạng thái rỗng ngay từ đầu (không trống trơn).
+        self._refresh_pinned_view()
 
         # Start background loop components last so all sub-widgets exist
         self._start_ui_refresh()
@@ -298,13 +326,13 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._open_settings_drawer(target)
 
     def _open_settings_drawer(self, tab_key: str):
-        # Giữ drawer cố định khi đổi tab: nội dung dài tự cuộn bên trong,
-        # không làm khung nhảy chiều ngang hoặc chiều cao.
+        # Chiều cao khung lấy theo tab: tab ngắn không chiếm hết màn hình,
+        # tab dài (Vision/Bộ lọc) được nới rộng để đỡ phải cuộn.
         drawer_geometry = {
             "relx": 0.02,
             "y": 34,
             "relwidth": 0.50,
-            "relheight": 0.88,
+            "relheight": _SETTINGS_DRAWER_HEIGHT.get(tab_key, 0.88),
         }
         if not self.settings_drawer.winfo_ismapped():
             self.settings_drawer.place(**drawer_geometry)
@@ -350,12 +378,17 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._hide_settings_ui()
 
     def _select_settings_tab(self, tab_key: str):
-        tab_name = _SETTINGS_TAB_TITLES.get(tab_key)
-        if tab_name and hasattr(self, "settings_tabs"):
-            try:
-                self.settings_tabs.set(tab_name)
-            except Exception:
-                pass
+        """Hiện đúng trang cài đặt được chọn và ghi rõ tên tab lên thanh tiêu đề."""
+        pages = getattr(self, "_settings_pages", {})
+        for key, page in pages.items():
+            if key != tab_key:
+                page.pack_forget()
+        page = pages.get(tab_key)
+        if page is not None:
+            page.pack(fill="both", expand=True)
+        title = _SETTINGS_TAB_TITLES.get(tab_key)
+        if title and hasattr(self, "lbl_settings_title"):
+            self.lbl_settings_title.configure(text=f"⚙  CÀI ĐẶT · {title}")
 
     def _toggle_theme(self):
         """Chuyển đổi theme sáng/tối. CTkinter tự xử lý nhờ tuple colors."""
@@ -422,19 +455,35 @@ class UIScadaMonitor(ctk.CTkFrame):
         # Primary Container Card
         main_card = ctk.CTkFrame(parent, fg_color=Style.BG_CARD, corner_radius=16)
         main_card.pack(fill="both", expand=True)
+        # MỌI widget con trực tiếp của main_card dùng grid (không trộn pack):
+        # hàng 0..3 là nội dung, hàng 4 là tiêu đề khung sự cố, hàng 5 là khung sự cố
+        # giãn hết phần còn lại xuống tới đáy thẻ.
+        main_card.grid_columnconfigure(0, weight=1)
 
         # ── Header ──
         header = ctk.CTkFrame(main_card, fg_color="transparent")
-        header.pack(fill="x", padx=24, pady=(15, 10))
+        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(15, 10))
         ctk.CTkLabel(header, text="GIÁM SÁT SDH", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(side="left")
         
         # Indicator Dot
         self.lbl_v_live = ctk.CTkLabel(header, text="⚫ TRỰC TIẾP", font=Style.FONT_BOLD_11, text_color=Style.COLOR_SUCCESS)
         self.lbl_v_live.pack(side="right")
 
+        # Ẩn bản đồ để nhường chỗ cho khung sự cố; Vision vẫn giám sát bình thường.
+        self._map_hidden = False
+        self._preview_aspect = None
+        self._vision_card = main_card
+        self.btn_map_toggle = ctk.CTkButton(
+            header, text="ẨN BẢN ĐỒ", width=104, height=24, corner_radius=6,
+            fg_color=Style.BUTTON_NEUTRAL, text_color=Style.TEXT_MAIN, font=Style.FONT_BOLD_11,
+            hover_color=Style.adjust_brightness(Style.SURFACE_CONTAINER_HIGH, 0.1),
+            command=self._toggle_map_preview,
+        )
+        self.btn_map_toggle.pack(side="right", padx=(0, 12))
+
         # Live Preview Viewport
-        self.preview_container = ctk.CTkFrame(main_card, fg_color=Style.BG_MAIN, corner_radius=12, height=320)
-        self.preview_container.pack(fill="x", padx=20, pady=5)
+        self.preview_container = ctk.CTkFrame(main_card, fg_color=Style.BG_MAIN, corner_radius=12, height=_PREVIEW_H_COLLAPSED)
+        self.preview_container.grid(row=1, column=0, sticky="ew", padx=20, pady=5)
         self.preview_container.pack_propagate(False)
         
         self.lbl_thumbnail = ctk.CTkLabel(self.preview_container, text="📷 CHƯA CÓ TÍN HIỆU", font=Style.FONT_BOLD_13, text_color=Style.THUMBNAIL_TEXT)
@@ -442,7 +491,7 @@ class UIScadaMonitor(ctk.CTkFrame):
 
         # Control Instrument Panel
         ctrl_shell = ctk.CTkFrame(main_card, fg_color="transparent")
-        ctrl_shell.pack(fill="x", padx=20, pady=(8, 10))
+        ctrl_shell.grid(row=2, column=0, sticky="ew", padx=20, pady=(8, 10))
 
         controls_row = ctk.CTkFrame(ctrl_shell, fg_color="transparent")
         controls_row.pack(fill="x")
@@ -523,100 +572,194 @@ class UIScadaMonitor(ctk.CTkFrame):
         head_min = ctk.CTkFrame(self.vision_controls_body, fg_color="transparent")
         head_min.pack(fill="x", padx=5)
         ctk.CTkLabel(head_min, text="ĐỘ NHẠY PHÁT HIỆN", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(side="left")
-        self.lbl_min_line = ctk.CTkLabel(head_min, text="70 px", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
+        self.lbl_min_line = ctk.CTkLabel(head_min, text=f"{_DEFAULT_MIN_LINE} px", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
         self.lbl_min_line.pack(side="right")
 
         self.slider_min_line = ctk.CTkSlider(self.vision_controls_body, from_=10, to=200, number_of_steps=19,
                                              height=16, progress_color=Style.COLOR_PRIMARY,
                                              command=self._on_min_line_change)
-        self.slider_min_line.set(70)
+        self.slider_min_line.set(_DEFAULT_MIN_LINE)
         self.slider_min_line.pack(fill="x", pady=(8, 20))
 
         self._set_vision_controls_collapsed(True)
 
         # Status Footer
         self.lbl_vision_status = ctk.CTkLabel(main_card, text="Trạng thái: Đang chờ...", font=Style.FONT_MAIN_11, text_color=Style.TEXT_SUB)
-        self.lbl_vision_status.pack(pady=(0, 10))
+        self.lbl_vision_status.grid(row=3, column=0, pady=(0, 10))
 
-        # Khung pin sự kiện - đặt dưới cùng khung Vision
+        # ── KHUNG SỰ CỐ ĐANG DIỄN RA (nằm trong thẻ trái, dưới nhãn trạng thái) ──
+        # Hàng 4 là tiêu đề, hàng 5 là khung danh sách giãn xuống tới đáy thẻ.
         pinned_head = ctk.CTkFrame(main_card, fg_color="transparent")
-        pinned_head.pack(fill="x", padx=20, pady=(0, 6))
-        ctk.CTkLabel(pinned_head, text="SỰ CỐ ĐANG DIỄN RA", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(side="left")
-        self.lbl_pinned_hint = ctk.CTkLabel(pinned_head, text="", font=Style.FONT_MAIN_11, text_color=Style.COLOR_SUCCESS)
+        pinned_head.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 6))
+        ctk.CTkLabel(pinned_head, text="SỰ CỐ ĐANG DIỄN RA", font=Style.FONT_BOLD_11,
+                     text_color=Style.TEXT_SUB).pack(side="left")
+        self.btn_pinned_clear = ctk.CTkButton(
+            pinned_head, text="🗑 XÓA HẾT", width=84, height=24, corner_radius=6,
+            fg_color=Style.BUTTON_NEUTRAL, hover_color=Style.COLOR_DANGER,
+            text_color=Style.TEXT_MAIN, font=Style.FONT_BOLD_11,
+            command=self._clear_pinned_events,
+        )
+        self.btn_pinned_clear.pack(side="right", padx=(8, 0))
+        self.lbl_pinned_hint = ctk.CTkLabel(pinned_head, text="", font=Style.FONT_BOLD_11,
+                                            text_color=Style.COLOR_SUCCESS)
         self.lbl_pinned_hint.pack(side="right")
 
         self.pinned_panel = ctk.CTkFrame(main_card, fg_color=Style.SURFACE_CONTAINER_LOW, corner_radius=12)
-        self.pinned_panel.pack(fill="x", padx=20, pady=(0, 15))
-        self.pinned_panel.columnconfigure(0, weight=1)
-        self._pinned_empty = ctk.CTkLabel(self.pinned_panel, text="Chưa có sự kiện pin", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB)
+        self.pinned_panel.grid(row=5, column=0, sticky="nsew", padx=20, pady=(0, 15))
+        # Khung chiếm toàn bộ phần còn lại của thẻ -> danh sách kéo dài xuống đáy.
+        main_card.grid_rowconfigure(5, weight=1, minsize=130)
+
+        # Con của pinned_panel dùng pack (không trộn grid trong cùng widget cha).
+        self._pinned_empty = ctk.CTkLabel(self.pinned_panel, text="Chưa có sự kiện pin",
+                                          font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB)
         self._pinned_empty.pack(fill="x", padx=14, pady=12)
+
         self._pinned_items_frame = ctk.CTkScrollableFrame(
             self.pinned_panel,
             fg_color="transparent",
-            height=170,
             scrollbar_button_color=Style.SURFACE_CONTAINER_HIGH,
             scrollbar_button_hover_color=Style.COLOR_PRIMARY,
         )
-        self._pinned_items_frame.pack(fill="x", padx=8, pady=8)
+        # Thanh cuộn mặc định cao tối thiểu ~200px và sẽ ép cả khung cao theo; hạ về 0.
+        try:
+            self._pinned_items_frame._scrollbar.configure(height=0)
+        except Exception:
+            pass
+        # Ban đầu không hiển thị; _refresh_pinned_view quyết định pack hay không.
         self._pinned_items_frame.pack_forget()
+
+        # Khung đổi bề rộng đáng kể -> vẽ lại để chữ ngắn/dài hợp lý.
+        self.pinned_panel.bind("<Configure>", self._on_pinned_panel_configure)
+
+    def _show_pinned_items_frame(self):
+        """Pack khung cuộn sự cố - dùng CHUNG tham số ở mọi chỗ để không lệch bố cục."""
+        self._pinned_items_frame.pack(fill="both", expand=True, padx=8, pady=8)
+
+    def _on_pinned_panel_configure(self, event=None):
+        """Khung sự cố đổi bề rộng nhiều -> vẽ lại để chọn chữ đầy đủ hay dạng ngắn."""
+        if not hasattr(self, "_pinned_items_frame"):
+            return
+        if not self._pinned_incidents:
+            return
+        if event is None or not hasattr(event, "width"):
+            return
+        if abs(event.width - 30 - getattr(self, "_pinned_render_w", 0)) > 40:
+            self._refresh_pinned_view()
 
     def _toggle_vision_controls(self):
         self._set_vision_controls_collapsed(not self._vision_controls_collapsed)
 
     def _set_vision_controls_collapsed(self, collapsed: bool):
         self._vision_controls_collapsed = collapsed
-        if collapsed:
-            self.vision_controls_body.pack_forget()
-            self.btn_vision_controls.configure(text="▶ CÀI ĐẶT")
+        if hasattr(self, "vision_controls_body"):
+            if collapsed:
+                self.vision_controls_body.pack_forget()
+                if hasattr(self, "btn_vision_controls"):
+                    self.btn_vision_controls.configure(text="▶ CÀI ĐẶT")
+            else:
+                self.vision_controls_body.pack(fill="x", pady=(10, 0))
+                if hasattr(self, "btn_vision_controls"):
+                    self.btn_vision_controls.configure(text="▼ CÀI ĐẶT")
+        # Khung xem trước nhường chỗ cho cụm CÀI ĐẶT khi mở rộng.
+        if hasattr(self, "preview_container"):
+            self._fit_preview_height()
+
+    def _fit_preview_height(self):
+        """Cho khung bản đồ cao vừa đủ để ảnh giãn hết bề rộng, có chặn trên."""
+        height = _PREVIEW_H_COLLAPSED
+        if not self._vision_controls_collapsed:
+            height = _PREVIEW_H_EXPANDED
+        elif self._preview_aspect:
+            # winfo_* trả pixel thật, còn kích thước widget/ảnh của CTk tính theo đơn vị
+            # chưa nhân tỉ lệ màn hình -> phải chia cho tỉ lệ.
+            scale = self._get_widget_scaling()
+            wanted = int((self.preview_container.winfo_width() / scale - 8) / self._preview_aspect) + 8
+            limit = int(self._vision_card.winfo_height() / scale * _PREVIEW_MAX_CARD_SHARE)
+            height = max(_PREVIEW_H_COLLAPSED, min(wanted, limit))
+        if height != getattr(self, "_preview_height", None):
+            self._preview_height = height
+            self.preview_container.configure(height=height)
+
+    def _toggle_map_preview(self):
+        self._map_hidden = not self._map_hidden
+        if self._map_hidden:
+            self.preview_container.grid_remove()
+            self.btn_map_toggle.configure(text="HIỆN BẢN ĐỒ", fg_color=Style.COLOR_PRIMARY)
         else:
-            self.vision_controls_body.pack(fill="x", pady=(10, 0))
-            self.btn_vision_controls.configure(text="▼ CÀI ĐẶT")
+            self.preview_container.grid()
+            self.btn_map_toggle.configure(text="ẨN BẢN ĐỒ", fg_color=Style.BUTTON_NEUTRAL)
 
     def _build_settings_tab(self, parent):
-        """Khung cài đặt hệ thống (hoán đổi với Vision) - Giao diện tiếng Việt."""
+        """Khung cài đặt hệ thống: thanh tiêu đề + 5 trang tự quản (không dùng Tabview)."""
         card = ctk.CTkFrame(parent, fg_color=Style.SURFACE_CONTAINER, corner_radius=14)
         card.pack(fill="both", expand=True, padx=4, pady=4)
 
-        header = ctk.CTkFrame(card, fg_color=Style.SURFACE_CONTAINER, corner_radius=10, height=38)
-        header.pack(fill="x", padx=14, pady=(14, 8))
-        header.pack_propagate(False)
-        ctk.CTkLabel(header, text="⚙  CẤU HÌNH THÔNG SỐ HỆ THỐNG", font=Style.FONT_BOLD_11,
-                     text_color=Style.TEXT_MAIN).pack(side="left", padx=12, pady=8)
-
-        self.settings_tabs = ctk.CTkTabview(
-            card,
-            fg_color="transparent",
-            segmented_button_fg_color=Style.SURFACE_CONTAINER,
-            segmented_button_selected_color=Style.COLOR_PRIMARY,
-            segmented_button_selected_hover_color=Style.COLOR_PRIMARY,
-            segmented_button_unselected_color=Style.SURFACE_CONTAINER_HIGH,
-            segmented_button_unselected_hover_color=Style.SURFACE_CONTAINER_HIGHEST,
-            text_color=Style.TEXT_MAIN,
+        # Thanh tiêu đề: tên tab đang mở bên trái, nút đóng bên phải.
+        header = ctk.CTkFrame(card, fg_color="transparent")
+        header.pack(fill="x", padx=14, pady=(10, 6))
+        self.lbl_settings_title = ctk.CTkLabel(
+            header, text="⚙  CÀI ĐẶT", font=Style.FONT_BOLD_13, text_color=Style.TEXT_MAIN
         )
-        self.settings_tabs.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.lbl_settings_title.pack(side="left")
+        ctk.CTkButton(
+            header, text="✕ ĐÓNG", width=84, height=28, corner_radius=8,
+            font=Style.FONT_BOLD_11, fg_color=Style.BUTTON_NEUTRAL,
+            hover_color=Style.COLOR_DANGER, text_color=Style.TEXT_MAIN,
+            command=self._hide_settings_ui,
+        ).pack(side="right")
 
-        tab_filter = self._make_settings_scroll_tab(self.settings_tabs.add("Bộ lọc"))
-        tab_sw     = self._make_settings_scroll_tab(self.settings_tabs.add("SolarWinds"))
-        tab_audio  = self._make_settings_scroll_tab(self.settings_tabs.add("Âm thanh"))
-        tab_vision = self._make_settings_scroll_tab(self.settings_tabs.add("Vision"))
-        tab_test   = self._make_settings_scroll_tab(self.settings_tabs.add("Kiểm tra"))
+        self._settings_body = ctk.CTkFrame(card, fg_color="transparent")
+        self._settings_body.pack(fill="both", expand=True, padx=6, pady=(0, 8))
 
-        self._build_filter_settings(tab_filter)
-        self._build_solarwinds_settings(tab_sw)
-        self._build_audio_settings(tab_audio)
-        self._build_vision_algo_settings(tab_vision)
-        self._build_test_settings(tab_test)
-        try:
-            # Các tab được điều khiển bằng menu ngoài, ẩn cụm nút tab bên trong để tránh trùng lặp.
-            self.settings_tabs._segmented_button.grid_forget()
-        except Exception:
-            pass
+        builders = {
+            "filter":     self._build_filter_settings,
+            "solarwinds": self._build_solarwinds_settings,
+            "audio":      self._build_audio_settings,
+            "vision":     self._build_vision_algo_settings,
+            "test":       self._build_test_settings,
+        }
+        self._settings_pages = {}
+        for key in ("filter", "solarwinds", "audio", "vision", "test"):
+            page = ctk.CTkScrollableFrame(
+                self._settings_body, fg_color="transparent", corner_radius=0
+            )
+            self._settings_pages[key] = page
+            builders[key](page)
 
-    def _make_settings_scroll_tab(self, tab):
-        """Tạo vùng nội dung cuộn đồng nhất cho mọi tab cài đặt."""
-        content = ctk.CTkScrollableFrame(tab, fg_color="transparent", corner_radius=0)
-        content.pack(fill="both", expand=True)
-        return content
+    # ── Hai hàm dựng dùng chung cho mọi tab cài đặt ──
+    def _setting_group(self, parent, title: str, hint: str = ""):
+        """Nhóm cài đặt có viền nền nhẹ; con của nhóm dùng pack."""
+        group = ctk.CTkFrame(parent, fg_color=Style.SURFACE_CONTAINER_LOW, corner_radius=10)
+        group.pack(fill="x", padx=10, pady=(0, 10))
+        ctk.CTkLabel(
+            group, text=title, font=Style.FONT_BOLD_12, text_color=Style.TEXT_MAIN
+        ).pack(anchor="w", padx=14, pady=(10, 4))
+        if hint:
+            ctk.CTkLabel(
+                group, text=hint, font=(Style.FONT_FAMILY, 10), text_color=Style.TEXT_SUB,
+                wraplength=560, justify="left",
+            ).pack(anchor="w", padx=14, pady=(0, 6))
+        return group
+
+    def _setting_slider(self, parent, title: str, from_, to, steps, value, text: str, command):
+        """Một hàng thanh trượt: tên mục + giá trị ở trên, rãnh trượt rõ màu ở dưới."""
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(4, 10))
+
+        head = ctk.CTkFrame(row, fg_color="transparent")
+        head.pack(fill="x")
+        ctk.CTkLabel(head, text=title, font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(side="left")
+        value_label = ctk.CTkLabel(head, text=text, font=Style.FONT_BOLD_12, text_color=Style.COLOR_PRIMARY)
+        value_label.pack(side="right")
+
+        slider = ctk.CTkSlider(
+            row, from_=from_, to=to, number_of_steps=steps, height=16,
+            fg_color=Style.PROGRESS_TRACK, progress_color=Style.COLOR_PRIMARY,
+            button_color=Style.COLOR_PRIMARY, command=command,
+        )
+        slider.set(value)
+        slider.pack(fill="x", pady=(6, 0))
+        return slider, value_label
 
 
 
@@ -713,100 +856,111 @@ class UIScadaMonitor(ctk.CTkFrame):
         ctk.CTkButton(page_f, text="<", width=30, height=26, fg_color=Style.SURFACE_CONTAINER, corner_radius=4).pack(side="left", padx=2)
         ctk.CTkButton(page_f, text=">", width=30, height=26, fg_color=Style.SURFACE_CONTAINER, corner_radius=4).pack(side="left", padx=2)
 
-    def _make_filter_btn(self, parent, text, mode, active_color):
-        btn = ctk.CTkButton(parent, text=text, width=95, height=30,
-                             font=Style.FONT_BOLD_12, corner_radius=8,
-                             command=lambda m=mode: self._set_filter(m))
-        btn.pack(side="left", padx=4, pady=4)
-        return btn
-
-    # ──────────────────────── SETTINGS PANEL ──────────────────
-
-    def _build_settings_panel(self, parent):
-        """Bảng điều khiển các thông số chi tiết."""
-        self._build_filter_settings(parent)
-        self._build_solarwinds_settings(parent)
-        self._build_audio_settings(parent)
-        self._build_test_settings(parent)
+    # ──────────────────────── SETTINGS TABS ──────────────────
 
     def _build_solarwinds_settings(self, parent):
         """Cấu hình kết nối SolarWinds."""
-        self._neon_section(parent, "KẾT NỐI SOLARWINDS", icon="📡")
+        conn = self._setting_group(parent, "Kết nối")
 
-        ctk.CTkLabel(parent, text="ĐỊA CHỈ API", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
-        self.ent_url_link = ctk.CTkEntry(parent, font=Style.FONT_BOLD_11, fg_color=Style.SURFACE_CONTAINER,
-                                         border_color=Style.GLASS_BORDER, text_color=Style.COLOR_PRIMARY, height=34)
-        self.ent_url_link.pack(fill="x", padx=16, pady=5)
-        self.ent_url_link.insert(0, "https://sw-core.local/api/v3")
+        ctk.CTkLabel(
+            conn, text="ĐỊA CHỈ SOLARWINDS", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB
+        ).pack(anchor="w", padx=14, pady=(0, 4))
+        self.ent_url_link = ctk.CTkEntry(
+            conn, font=Style.FONT_BOLD_11, fg_color=Style.SURFACE_CONTAINER,
+            border_color=Style.GLASS_BORDER, text_color=Style.COLOR_PRIMARY, height=34,
+            placeholder_text="https://địa-chỉ-solarwinds",
+        )
+        self.ent_url_link.pack(fill="x", padx=14, pady=(0, 10))
+        # Chỉ điền địa chỉ thật đang cấu hình; không dùng địa chỉ mẫu.
+        current_url = str(self._scraper.config.get("url", "") or "").strip()
+        if current_url:
+            self.ent_url_link.insert(0, current_url)
 
-        # SolarWinds Poll Interval
-        ctk.CTkLabel(parent, text="TẦN SUẤT QUÉT SOLARWINDS (GIÂY)", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
-        poll_sw_f = ctk.CTkFrame(parent, fg_color="transparent")
-        poll_sw_f.pack(fill="x", padx=16, pady=5)
-        self.slider_poll = ctk.CTkSlider(poll_sw_f, from_=10, to=300, number_of_steps=29,
-                                         fg_color=Style.SURFACE_CONTAINER, progress_color=Style.COLOR_PRIMARY,
-                                         button_color=Style.COLOR_PRIMARY,
-                                         command=lambda v: self.lbl_poll_val.configure(text=f"{int(float(v))}s"))
-        self.slider_poll.set(30)
-        self.slider_poll.pack(side="left", fill="x", expand=True)
-        self.lbl_poll_val = ctk.CTkLabel(poll_sw_f, text="30s", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
-        self.lbl_poll_val.pack(side="left", padx=10)
+        try:
+            poll_value = int(self._scraper.config.get("poll_interval", _DEFAULT_SW_POLL))
+        except (TypeError, ValueError):
+            poll_value = _DEFAULT_SW_POLL
+        # Chu kỳ tải lại trang SolarWinds: 10–60 giây, bước 5 giây.
+        poll_value = min(60, max(10, poll_value))
+        self.slider_poll, self.lbl_poll_val = self._setting_slider(
+            conn, "CHU KỲ QUÉT", 10, 60, 10, poll_value,
+            f"{poll_value} giây", self._on_poll_change,
+        )
 
-        status_f = ctk.CTkFrame(parent, fg_color="transparent")
-        status_f.pack(fill="x", padx=16, pady=(10, 5))
-        ctk.CTkLabel(status_f, text="● ĐÃ KẾT NỐI", font=Style.FONT_BOLD_11, text_color=Style.COLOR_SUCCESS).pack(side="left")
-        ctk.CTkButton(status_f, text="ĐỔI MẬT KHẨU CHỦ", font=Style.FONT_BOLD_11, fg_color="transparent",
-                      text_color=Style.COLOR_PRIMARY, hover_color=Style.SURFACE_CONTAINER, width=120, height=20,
-                      command=self._on_change_master_pass).pack(side="right")
-        # Final Save Button
-        ctk.CTkButton(parent, text="💾 LƯU & ĐỒNG BỘ HỆ THỐNG", font=Style.FONT_BOLD_12, height=44,
-                      fg_color=Style.SURFACE_CONTAINER_HIGH, border_color=Style.COLOR_PRIMARY, border_width=1,
-                      hover_color=Style.SURFACE_CONTAINER_HIGHEST, command=self._save_settings
-                      ).pack(fill="x", padx=16, pady=(20, 20))
+        # Trạng thái thật của phiên giám sát (được _set_status cập nhật).
+        self.lbl_sw_state = ctk.CTkLabel(
+            conn, text="Chưa giám sát", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB
+        )
+        self.lbl_sw_state.pack(anchor="w", padx=14, pady=(0, 8))
+
+        ctk.CTkButton(
+            conn, text="ÁP DỤNG", height=36, corner_radius=10, font=Style.FONT_BOLD_12,
+            fg_color=Style.COLOR_PRIMARY, text_color="#ffffff",
+            hover_color=Style.adjust_brightness(Style.COLOR_PRIMARY, 0.1),
+            command=self._save_settings,
+        ).pack(fill="x", padx=14, pady=(0, 6))
+        ctk.CTkLabel(
+            conn,
+            text="Địa chỉ và chu kỳ quét áp dụng cho phiên đang chạy; chưa được lưu lại sau khi tắt ứng dụng.",
+            font=(Style.FONT_FAMILY, 10), text_color=Style.TEXT_SUB,
+            wraplength=560, justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 10))
+
+        sec = self._setting_group(parent, "Bảo mật")
+        ctk.CTkButton(
+            sec, text="ĐỔI MẬT KHẨU CHỦ", height=34, corner_radius=10, font=Style.FONT_BOLD_11,
+            fg_color=Style.BUTTON_NEUTRAL, hover_color=Style.COLOR_DANGER, text_color=Style.TEXT_MAIN,
+            command=self._on_change_master_pass,
+        ).pack(fill="x", padx=14, pady=(0, 10))
 
     def _build_audio_settings(self, parent):
         """Cấu hình âm lượng, mute và TTS."""
-        self._neon_section(parent, "ÂM THANH CẢNH BÁO", icon="🔊")
+        vol_group = self._setting_group(parent, "Âm lượng chung")
+        self.slider_vol, self.lbl_vol_pct = self._setting_slider(
+            vol_group, "ÂM LƯỢNG TỔNG", 0, 1, 20, 1.0, "100%", self._on_volume_change
+        )
 
-        ctk.CTkLabel(parent, text="ÂM LƯỢNG TỔNG", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
-        vol_f = ctk.CTkFrame(parent, fg_color="transparent")
-        vol_f.pack(fill="x", padx=16, pady=5)
-        self.slider_vol = ctk.CTkSlider(vol_f, from_=0, to=1,
-                                        fg_color=Style.SURFACE_CONTAINER, progress_color=Style.COLOR_PRIMARY,
-                                        button_color=Style.COLOR_PRIMARY, command=self._on_volume_change)
-        self.slider_vol.set(1.0)
-        self.slider_vol.pack(side="left", fill="x", expand=True)
-        self.lbl_vol_pct = ctk.CTkLabel(vol_f, text="100%", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
-        self.lbl_vol_pct.pack(side="left", padx=10)
+        alert_group = self._setting_group(
+            parent, "Theo loại cảnh báo",
+            "Kéo để chỉnh âm lượng riêng, ▶ để nghe thử, gạt Tắt tiếng để im loại đó.",
+        )
+        grid = ctk.CTkFrame(alert_group, fg_color="transparent")
+        grid.pack(fill="x", padx=14, pady=(0, 10))
+        grid.grid_columnconfigure(0, minsize=200)
+        grid.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(parent, text="ÂM LƯỢNG & MUTE THEO LOẠI CẢNH BÁO", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
         self._alert_volume_labels = {}
         self._alert_mute_vars = {}
-        for event_type, label in _ALERT_AUDIO_TYPES:
-            self._make_alert_audio_row(parent, label, event_type)
+        for row, (event_type, label) in enumerate(_ALERT_AUDIO_TYPES):
+            self._make_alert_audio_row(grid, row, label, event_type)
 
-        tts_f = ctk.CTkFrame(parent, fg_color="transparent")
-        tts_f.pack(fill="x", padx=16, pady=5)
-        ctk.CTkLabel(tts_f, text="ĐỌC GIỌNG NÓI (TTS)", font=Style.FONT_BOLD_11, text_color=Style.TEXT_MAIN).pack(side="left")
-        self.sw_voice = ctk.CTkSwitch(tts_f, text="", progress_color=Style.COLOR_PRIMARY, fg_color=Style.SURFACE_CONTAINER,
-                                       variable=self._voice_var, command=self._on_voice_toggle)
-        self.sw_voice.pack(side="right")
+        voice_group = self._setting_group(parent, "Giọng đọc")
+        tts_f = ctk.CTkFrame(voice_group, fg_color="transparent")
+        tts_f.pack(fill="x", padx=14, pady=(0, 10))
 
-        ctk.CTkLabel(parent, text="TỐC ĐỘ ĐỌC", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16)
+        self.sw_voice = ctk.CTkSwitch(
+            tts_f, text="ĐỌC GIỌNG NÓI", progress_color=Style.COLOR_PRIMARY,
+            fg_color=Style.SURFACE_CONTAINER, font=Style.FONT_BOLD_11,
+            variable=self._voice_var, command=self._on_voice_toggle,
+        )
+        self.sw_voice.pack(side="left")
+
         self._voice_rate_var = ctk.StringVar(value="Bình thường (1.0x)")
-        self.cmb_rate = ctk.CTkComboBox(parent, values=["Bình thường (1.0x)", "Nhanh (1.5x)", "Chậm (0.7x)"],
-                                             variable=self._voice_rate_var, height=32,
-                                             fg_color=Style.SURFACE_CONTAINER, border_color=Style.GLASS_BORDER,
-                                             button_color=Style.SURFACE_CONTAINER_HIGH, text_color=Style.TEXT_MAIN,
-                                             font=Style.FONT_BOLD_11, dropdown_font=Style.FONT_MAIN_11,
-                                             command=self._on_rate_change)
-        self.cmb_rate.pack(fill="x", padx=16, pady=5)
+        self.cmb_rate = ctk.CTkComboBox(
+            tts_f, values=["Bình thường (1.0x)", "Nhanh (1.5x)", "Chậm (0.7x)"],
+            variable=self._voice_rate_var, width=220, height=32,
+            fg_color=Style.SURFACE_CONTAINER, border_color=Style.GLASS_BORDER,
+            button_color=Style.SURFACE_CONTAINER_HIGH, text_color=Style.TEXT_MAIN,
+            font=Style.FONT_BOLD_11, dropdown_font=Style.FONT_MAIN_11,
+            command=self._on_rate_change,
+        )
+        self.cmb_rate.pack(side="right")
 
     def _build_test_settings(self, parent):
         """Các nút kiểm tra nhanh âm thanh/cảnh báo."""
-        self._neon_section(parent, "KIỂM TRA CHỨC NĂNG", icon="🛠️")
-        test_grid = ctk.CTkFrame(parent, fg_color="transparent")
-        test_grid.pack(fill="x", padx=16, pady=10)
+        sound_group = self._setting_group(parent, "Thử âm thanh")
+        test_grid = ctk.CTkFrame(sound_group, fg_color="transparent")
+        test_grid.pack(fill="x", padx=14, pady=(0, 10))
 
         btns = [
             ("🎤 THỬ GIỌNG",  self._test_voice_sound),
@@ -822,9 +976,12 @@ class UIScadaMonitor(ctk.CTkFrame):
         test_grid.columnconfigure((0, 1), weight=1)
 
         # ── Giả lập từng loại sự cố để kiểm tra hiển thị + âm thanh ──
-        self._neon_section(parent, "GIẢ LẬP SỰ CỐ THEO TÌNH HUỐNG", icon="🧪")
-        scen_grid = ctk.CTkFrame(parent, fg_color="transparent")
-        scen_grid.pack(fill="x", padx=16, pady=10)
+        scen_group = self._setting_group(
+            parent, "Giả lập sự cố",
+            "Sự kiện giả lập đi qua luồng xử lý thật: có hiện lên bảng, có âm thanh và có ghi vào file log.",
+        )
+        scen_grid = ctk.CTkFrame(scen_group, fg_color="transparent")
+        scen_grid.pack(fill="x", padx=14, pady=(0, 4))
 
         scenarios = [
             ("📡 MẤT KẾT NỐI TRẠM", "node_down",      Style.COLOR_DANGER),
@@ -843,136 +1000,93 @@ class UIScadaMonitor(ctk.CTkFrame):
             b.grid(row=i//2, column=i%2, padx=4, pady=4, sticky="ew")
         scen_grid.columnconfigure((0, 1), weight=1)
 
-        ctk.CTkButton(parent, text="🐞 GIẢ LẬP SỰ CỐ NGẪU NHIÊN (DOWN/UP)", font=Style.FONT_BOLD_11, height=40,
+        ctk.CTkButton(scen_group, text="🐞 GIẢ LẬP SỰ CỐ NGẪU NHIÊN (DOWN/UP)", font=Style.FONT_BOLD_11, height=40,
                       fg_color=Style.EMERGENCY_BG, border_color=Style.EMERGENCY_BORDER, border_width=1,
                       text_color=Style.COLOR_DANGER, hover_color=Style.EMERGENCY_HOVER,
-                      command=self._trigger_test_incident).pack(fill="x", padx=16, pady=(10, 20))
+                      command=self._trigger_test_incident).pack(fill="x", padx=14, pady=(6, 10))
 
-    def _neon_section(self, parent, title, icon=None):
-        f = ctk.CTkFrame(parent, fg_color="transparent")
-        f.pack(fill="x", padx=16, pady=(20, 10))
-        
-        # Bottom border for title section
-        ctk.CTkFrame(f, fg_color=Style.GLASS_BORDER, height=1).place(relx=0, rely=1.0, relwidth=1.0)
-        
-        pref = f"{icon} " if icon else ""
-        ctk.CTkLabel(f, text=pref + title, font=Style.FONT_BOLD_13, text_color=Style.TEXT_MAIN).pack(side="left", pady=(0, 6))
+    def _make_alert_audio_row(self, grid, row: int, label: str, event_type: str):
+        """Một hàng cho mỗi loại cảnh báo: tên | thanh trượt | % | nghe thử | tắt tiếng."""
+        ctk.CTkLabel(
+            grid, text=label, font=Style.FONT_BOLD_11, text_color=Style.TEXT_MAIN,
+            anchor="w", justify="left",
+        ).grid(row=row, column=0, sticky="w", pady=4)
 
-    def _make_alert_audio_row(self, parent, label: str, event_type: str):
-        """Tạo một dòng chỉnh âm lượng/mute cho từng loại cảnh báo."""
-        row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=5)
+        slider = ctk.CTkSlider(
+            grid, from_=0, to=1, height=16,
+            fg_color=Style.PROGRESS_TRACK, progress_color=Style.COLOR_PRIMARY,
+            button_color=Style.COLOR_PRIMARY,
+            command=lambda v, et=event_type: self._on_alert_volume_change(et, v),
+        )
+        slider.set(1.0)
+        slider.grid(row=row, column=1, sticky="ew", padx=(10, 10), pady=4)
 
-        head = ctk.CTkFrame(row, fg_color="transparent")
-        head.pack(fill="x")
-        ctk.CTkLabel(head, text=label, font=Style.FONT_BOLD_11, text_color=Style.TEXT_MAIN, anchor="w").pack(side="left")
+        pct = ctk.CTkLabel(grid, text="100%", font=Style.FONT_BOLD_11,
+                           text_color=Style.COLOR_PRIMARY, width=44)
+        pct.grid(row=row, column=2, pady=4)
+        self._alert_volume_labels[event_type] = pct
+
+        ctk.CTkButton(
+            grid, text="▶", width=30, height=26, corner_radius=6, font=Style.FONT_BOLD_11,
+            fg_color=Style.SURFACE_CONTAINER_HIGH, hover_color=Style.COLOR_PRIMARY,
+            text_color=Style.TEXT_MAIN,
+            command=lambda et=event_type: self._test_alert_sound(et),
+        ).grid(row=row, column=3, padx=(8, 8), pady=4)
 
         mute_var = ctk.BooleanVar(value=False)
         self._alert_mute_vars[event_type] = mute_var
         ctk.CTkSwitch(
-            head, text="Mute", variable=mute_var,
+            grid, text="Tắt tiếng", variable=mute_var,
             progress_color=Style.COLOR_DANGER, fg_color=Style.SURFACE_CONTAINER,
-            font=Style.FONT_BOLD_11, width=70,
-            command=lambda et=event_type: self._on_alert_mute_toggle(et)
-        ).pack(side="right")
+            font=Style.FONT_BOLD_11,
+            command=lambda et=event_type: self._on_alert_mute_toggle(et),
+        ).grid(row=row, column=4, pady=4)
 
-        body = ctk.CTkFrame(row, fg_color="transparent")
-        body.pack(fill="x", pady=(3, 0))
-        slider = ctk.CTkSlider(
-            body, from_=0, to=1,
-            fg_color=Style.SURFACE_CONTAINER, progress_color=Style.COLOR_PRIMARY,
-            button_color=Style.COLOR_PRIMARY,
-            command=lambda v, et=event_type: self._on_alert_volume_change(et, v)
+    def _build_vision_algo_settings(self, parent):
+        """Cấu hình chi tiết thuật toán Vision (Lấy mẫu, Mode, Ngưỡng)."""
+        scan_group = self._setting_group(parent, "Quét")
+        self.slider_vision_poll, self.lbl_vision_poll = self._setting_slider(
+            scan_group, "TẦN SUẤT QUÉT", 1, 30, 29, 5, "5s", self._on_vision_poll_change
         )
-        slider.set(1.0)
-        slider.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
-        pct = ctk.CTkLabel(body, text="100%", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY, width=42)
-        pct.pack(side="left")
-        self._alert_volume_labels[event_type] = pct
-
-    def _build_vision_algo_settings(self, panel):
-        """Cấu hình chi tiết thuật toán Vision (Lấy mẫu, Mode)."""
-        self._neon_section(panel, "THUẬT TOÁN VISION SDH", icon="👁️")
-
-        # Poll Interval (Vision Sampling)
-        ctk.CTkLabel(panel, text="TẦN SUẤT QUÉT (GIÂY)", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
-        poll_f = ctk.CTkFrame(panel, fg_color="transparent")
-        poll_f.pack(fill="x", padx=16, pady=5)
-        
-        self.slider_vision_poll = ctk.CTkSlider(poll_f, from_=1, to=30, number_of_steps=29,
-                                               fg_color=Style.SURFACE_CONTAINER, progress_color=Style.COLOR_PRIMARY,
-                                               button_color=Style.COLOR_PRIMARY, 
-                                               command=self._on_vision_poll_change)
-        self.slider_vision_poll.set(5)
-        self.slider_vision_poll.pack(side="left", fill="x", expand=True)
-        self.lbl_vision_poll = ctk.CTkLabel(poll_f, text="5s", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
-        self.lbl_vision_poll.pack(side="left", padx=10)
-
-        # Detection Mode
-        ctk.CTkLabel(panel, text="CHẾ ĐỘ XỬ LÝ ẢNH", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16)
+        ctk.CTkLabel(
+            scan_group, text="CHẾ ĐỘ XỬ LÝ ẢNH", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB
+        ).pack(anchor="w", padx=14, pady=(0, 4))
         self._detection_mode_var = ctk.StringVar(value="OpenCV (Edge)")
-        self.cmb_vmode = ctk.CTkComboBox(panel, values=["OpenCV (Edge)", "Simple (Fast)"],
-                                         variable=self._detection_mode_var, height=32,
-                                         fg_color=Style.SURFACE_CONTAINER, border_color=Style.GLASS_BORDER,
-                                         button_color=Style.SURFACE_CONTAINER_HIGH, text_color=Style.TEXT_MAIN,
-                                         font=Style.FONT_BOLD_11, dropdown_font=Style.FONT_MAIN_11,
-                                         command=self._on_vision_mode_change)
-        self.cmb_vmode.pack(fill="x", padx=16, pady=5)
-
-        # Red Threshold (Simple Mode Only)
-        ctk.CTkLabel(panel, text="NGƯỠNG MÀU ĐỎ (SIMPLE MODE)", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
-        red_f = ctk.CTkFrame(panel, fg_color="transparent")
-        red_f.pack(fill="x", padx=16, pady=(5, 10))
-        self.slider_red = ctk.CTkSlider(red_f, from_=50, to=255, number_of_steps=20,
-                                        fg_color=Style.SURFACE_CONTAINER, progress_color=Style.COLOR_PRIMARY,
-                                        command=self._on_red_threshold_change)
-        self.slider_red.set(140)
-        self.slider_red.pack(side="left", fill="x", expand=True)
-        self.lbl_red = ctk.CTkLabel(red_f, text="140", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
-        self.lbl_red.pack(side="left", padx=10)
-
-        # Min Line Length (OpenCV Mode Only)
-        ctk.CTkLabel(panel, text="ĐỘ NHẠY PHÁT HIỆN (OPENCV - PX)", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
-        minline_f = ctk.CTkFrame(panel, fg_color="transparent")
-        minline_f.pack(fill="x", padx=16, pady=5)
-        self.slider_min_line_settings = ctk.CTkSlider(minline_f, from_=10, to=200, number_of_steps=19,
-                                                      fg_color=Style.SURFACE_CONTAINER, progress_color=Style.COLOR_PRIMARY,
-                                                      command=self._on_min_line_change)
-        self.slider_min_line_settings.set(70)
-        self.slider_min_line_settings.pack(side="left", fill="x", expand=True)
-        self.lbl_min_line_settings = ctk.CTkLabel(minline_f, text="70 px", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
-        self.lbl_min_line_settings.pack(side="left", padx=10)
-
-        ctk.CTkLabel(panel, text="THỜI GIAN CÔ LẬP MỖI TUYẾN ĐỨT (PHÚT)", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
-        cooldown_f = ctk.CTkFrame(panel, fg_color="transparent")
-        cooldown_f.pack(fill="x", padx=16, pady=(5, 10))
-        self.slider_cluster_cooldown = ctk.CTkSlider(
-            cooldown_f, from_=0, to=240, number_of_steps=48,
-            fg_color=Style.SURFACE_CONTAINER, progress_color=Style.COLOR_PRIMARY,
-            button_color=Style.COLOR_PRIMARY, command=self._on_cluster_cooldown_change
+        self.cmb_vmode = ctk.CTkComboBox(
+            scan_group, values=["OpenCV (Edge)", "Simple (Fast)"],
+            variable=self._detection_mode_var, height=32,
+            fg_color=Style.SURFACE_CONTAINER, border_color=Style.GLASS_BORDER,
+            button_color=Style.SURFACE_CONTAINER_HIGH, text_color=Style.TEXT_MAIN,
+            font=Style.FONT_BOLD_11, dropdown_font=Style.FONT_MAIN_11,
+            command=self._on_vision_mode_change,
         )
-        self.slider_cluster_cooldown.set(180)
-        self.slider_cluster_cooldown.pack(side="left", fill="x", expand=True)
-        self.lbl_cluster_cooldown = ctk.CTkLabel(cooldown_f, text="180 phút", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
-        self.lbl_cluster_cooldown.pack(side="left", padx=10)
+        self.cmb_vmode.pack(fill="x", padx=14, pady=(0, 10))
 
-        ctk.CTkLabel(panel, text="SỐ LƯỢT QUÉT ĐỨNG HÌNH ĐỂ CẢNH BÁO TREO", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
-        freeze_f = ctk.CTkFrame(panel, fg_color="transparent")
-        freeze_f.pack(fill="x", padx=16, pady=(5, 10))
-        self.slider_freeze_scans = ctk.CTkSlider(
-            freeze_f, from_=2, to=100, number_of_steps=98,
-            fg_color=Style.SURFACE_CONTAINER, progress_color=Style.COLOR_PRIMARY,
-            button_color=Style.COLOR_PRIMARY, command=self._on_freeze_scan_change
+        thr_group = self._setting_group(
+            parent, "Ngưỡng phát hiện", "Chỉ ngưỡng của chế độ đang chọn mới có tác dụng."
         )
-        self.slider_freeze_scans.set(6)
-        self.slider_freeze_scans.pack(side="left", fill="x", expand=True)
-        self.lbl_freeze_scans = ctk.CTkLabel(freeze_f, text="6 lượt", font=Style.FONT_BOLD_11, text_color=Style.COLOR_PRIMARY)
-        self.lbl_freeze_scans.pack(side="left", padx=10)
+        self.slider_min_line_settings, self.lbl_min_line_settings = self._setting_slider(
+            thr_group, "ĐỘ DÀI TUYẾN TỐI THIỂU (chế độ OpenCV)", 10, 200, 19, _DEFAULT_MIN_LINE,
+            f"{_DEFAULT_MIN_LINE} px", self._on_min_line_change,
+        )
+        self.slider_red, self.lbl_red = self._setting_slider(
+            thr_group, "NGƯỠNG MÀU ĐỎ (chế độ Simple)", 50, 255, 20, 140,
+            "140", self._on_red_threshold_change,
+        )
 
+        # Không còn báo lại theo thời gian: mỗi tuyến đứt báo một lần rồi bị cô lập.
+        self._setting_group(
+            parent, "Cách báo động tuyến đứt",
+            "Mỗi tuyến đứt chỉ báo MỘT lần (sau khi thấy 2 lượt quét liên tiếp) rồi bị cô lập: "
+            "không báo lại trong suốt thời gian tuyến đó còn đứt. Chỉ báo tiếp khi tuyến đã phục hồi "
+            "(hết đỏ 3 lượt quét liên tiếp) rồi đứt lại, hoặc khi một tuyến khác đứt.",
+        )
+
+        freeze_group = self._setting_group(parent, "Phát hiện màn hình SDH đứng hình")
         self._freeze_detection_var = ctk.BooleanVar(value=True)
         self.sw_freeze_detection = ctk.CTkSwitch(
-            panel,
+            freeze_group,
             text="BẬT CẢNH BÁO ĐỨNG HÌNH ROI",
             variable=self._freeze_detection_var,
             progress_color=Style.COLOR_PRIMARY,
@@ -981,43 +1095,47 @@ class UIScadaMonitor(ctk.CTkFrame):
             font=Style.FONT_BOLD_11,
             command=self._on_freeze_detection_toggle,
         )
-        self.sw_freeze_detection.pack(anchor="w", padx=16, pady=(0, 10))
+        self.sw_freeze_detection.pack(anchor="w", padx=14, pady=(0, 6))
 
-        # ── Thời gian báo lại cùng 1 tuyến đứt (phút) ──
-        ctk.CTkLabel(panel, text="THỜI GIAN BÁO LẠI SỰ CỐ (PHÚT)", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
-        ctk.CTkLabel(
-            panel,
-            text="Sau khi báo 1 tuyến đứt, hệ thống im lặng trong khoảng này rồi mới báo lại nếu tuyến vẫn còn sự cố. Cụm đã ACK sẽ im hẳn tới khi phục hồi/tái phát.",
-            font=(Style.FONT_FAMILY, 10), text_color=Style.TEXT_SUB,
-            wraplength=920, justify="left"
-        ).pack(anchor="w", padx=16, pady=(0, 4))
-        recheck_f = ctk.CTkFrame(panel, fg_color="transparent")
-        recheck_f.pack(fill="x", padx=16, pady=(0, 12))
-        self.ent_recheck_min = ctk.CTkEntry(
-            recheck_f, width=100, height=34, justify="center",
-            font=Style.FONT_BOLD_13, fg_color=Style.SURFACE_CONTAINER,
-            border_color=Style.GLASS_BORDER, text_color=Style.COLOR_PRIMARY,
+        self.slider_freeze_scans, self.lbl_freeze_scans = self._setting_slider(
+            freeze_group, "SỐ LƯỢT QUÉT KHÔNG ĐỔI", 2, 100, 98, _DEFAULT_FREEZE_SCANS,
+            self._freeze_scans_text(_DEFAULT_FREEZE_SCANS), self._on_freeze_scan_change,
         )
-        self.ent_recheck_min.insert(0, "180")
-        self.ent_recheck_min.pack(side="left")
-        self.ent_recheck_min.bind("<Return>", lambda e: self._on_recheck_interval_change())
-        self.ent_recheck_min.bind("<FocusOut>", lambda e: self._on_recheck_interval_change())
-        ctk.CTkLabel(recheck_f, text="phút", font=Style.FONT_BOLD_11, text_color=Style.TEXT_MAIN).pack(side="left", padx=8)
-        ctk.CTkButton(
-            recheck_f, text="ÁP DỤNG", width=90, height=34, corner_radius=8,
-            fg_color=Style.COLOR_PRIMARY, font=Style.FONT_BOLD_11,
-            command=self._on_recheck_interval_change,
-        ).pack(side="left", padx=8)
+
+        # Tô mờ thanh trượt của chế độ không dùng tới.
+        self._update_vision_threshold_state()
+
+    def _freeze_scans_text(self, scans: int) -> str:
+        """Nhãn số lượt quét đứng hình kèm thời gian thực tế theo chu kỳ quét Vision."""
+        try:
+            poll = max(1, int(self._vision.poll_interval))
+        except (TypeError, ValueError):
+            poll = 5
+        return f"{scans} lượt (≈ {scans * poll} giây)"
+
+    def _update_vision_threshold_state(self):
+        """Chỉ ngưỡng của chế độ đang chọn được chỉnh; ngưỡng còn lại bị làm mờ."""
+        try:
+            mode = str(self._detection_mode_var.get())
+        except Exception:
+            mode = ""
+        simple = "simple" in mode.lower()
+        for attr, enabled in (("slider_min_line_settings", not simple), ("slider_red", simple)):
+            slider = getattr(self, attr, None)
+            if slider is None:
+                continue
+            try:
+                slider.configure(state="normal" if enabled else "disabled")
+            except Exception:
+                pass
 
     def _build_filter_settings(self, panel):
         """Inline whitelist / blacklist / keyword filter management."""
-        self._neon_section(panel, "BỘ LỌC TRẠM", icon="🎯")
-        ctk.CTkLabel(
-            panel,
-            text="Quản lý whitelist, blacklist và từ khóa chặn trực tiếp trong khung cài đặt này.",
-            font=(Style.FONT_FAMILY, 10), text_color=Style.TEXT_SUB,
-            wraplength=920, justify="left"
-        ).pack(anchor="w", padx=16, pady=(0, 10))
+        self.lbl_filter_state = ctk.CTkLabel(
+            panel, text="", font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB,
+            wraplength=600, justify="left",
+        )
+        self.lbl_filter_state.pack(anchor="w", padx=16, pady=(4, 10))
 
         filter_grid = ctk.CTkFrame(panel, fg_color="transparent")
         filter_grid.pack(fill="both", expand=True, padx=16, pady=(0, 10))
@@ -1025,15 +1143,15 @@ class UIScadaMonitor(ctk.CTkFrame):
         filter_grid.grid_rowconfigure(0, weight=1)
 
         self._make_filter_editor_column(
-            filter_grid, 0, "WHITELIST TRẠM", "Trạm luôn được giữ lại",
+            filter_grid, 0, "CHỈ GIÁM SÁT CÁC TRẠM NÀY", "Tên trạm",
             "ent_whitelist", "whitelist_scroll", self._add_to_whitelist
         )
         self._make_filter_editor_column(
-            filter_grid, 1, "BLACKLIST TRẠM", "Trạm luôn bị chặn",
+            filter_grid, 1, "BỎ QUA CÁC TRẠM NÀY", "Tên trạm",
             "ent_blacklist", "blacklist_scroll", self._add_to_blacklist
         )
         self._make_filter_editor_column(
-            filter_grid, 2, "TỪ KHÓA CHẶN", "Chặn sự kiện có nội dung chứa từ khóa",
+            filter_grid, 2, "BỎ QUA SỰ KIỆN CHỨA TỪ KHÓA", "Từ khóa",
             "ent_keyword", "keyword_scroll", self._add_to_keyword_blacklist
         )
         self._refresh_filters_ui()
@@ -1066,42 +1184,11 @@ class UIScadaMonitor(ctk.CTkFrame):
         ).grid(row=0, column=1, sticky="e")
 
         scroll = ctk.CTkScrollableFrame(
-            col, height=420, fg_color=Style.SURFACE_CONTAINER_LOW, corner_radius=10
+            col, height=300, fg_color=Style.SURFACE_CONTAINER_LOW, corner_radius=10
         )
         scroll.grid(row=2, column=0, sticky="nsew")
         scroll.grid_columnconfigure(0, weight=1)
         setattr(self, scroll_attr, scroll)
-
-    def _make_filter_editor(self, parent, title, hint, entry_attr, scroll_attr, add_command):
-        ctk.CTkLabel(parent, text=title, font=Style.FONT_BOLD_11, text_color=Style.TEXT_SUB).pack(anchor="w", padx=16, pady=(10, 0))
-        row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=5)
-
-        entry = ctk.CTkEntry(
-            row, height=34, placeholder_text=hint,
-            fg_color=Style.SURFACE_CONTAINER, border_color=Style.GLASS_BORDER,
-            text_color=Style.TEXT_MAIN, font=Style.FONT_MAIN_11,
-        )
-        entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        entry.bind("<Return>", lambda _event: add_command())
-        setattr(self, entry_attr, entry)
-
-        ctk.CTkButton(
-            row, text="THÊM", width=70, height=34,
-            font=Style.FONT_BOLD_11, fg_color=Style.SURFACE_CONTAINER_HIGH,
-            hover_color=Style.SURFACE_CONTAINER_HIGHEST, command=add_command,
-        ).pack(side="right")
-
-        scroll = ctk.CTkScrollableFrame(
-            parent, height=74, fg_color=Style.SURFACE_CONTAINER_LOW, corner_radius=10
-        )
-        scroll.pack(fill="x", padx=16, pady=(0, 8))
-        scroll.grid_columnconfigure(0, weight=1)
-        setattr(self, scroll_attr, scroll)
-
-    def _section(self, parent, title):
-        ctk.CTkLabel(parent, text=title, font=Style.FONT_BOLD_13,
-                      text_color=Style.COLOR_PRIMARY).pack(anchor="w", padx=16, pady=(12, 4))
 
     # ──────────────────────── THUMBNAIL LOOP ──────────────────
     def _refresh_thumbnail_loop(self):
@@ -1110,10 +1197,17 @@ class UIScadaMonitor(ctk.CTkFrame):
             if self._vision.is_running() and _PIL_AVAILABLE:
                 pil_img = self._vision.get_latest_thumbnail()
                 if pil_img is not None:
-                    # Convert PIL Image sang CTkImage (Enlarged width)
+                    # Convert PIL Image sang CTkImage, khớp kích thước khung xem trước
+                    self._preview_aspect = pil_img.width / max(1, pil_img.height)
+                    self._fit_preview_height()
+                    thumb_w, thumb_h = pinned_layout.thumbnail_size(
+                        self.preview_container.winfo_width() / self._get_widget_scaling(),
+                        self._preview_height,
+                        aspect=self._preview_aspect,
+                    )
                     ctk_img = ctk.CTkImage(
                         light_image=pil_img, dark_image=pil_img,
-                        size=(480, 280)
+                        size=(thumb_w, thumb_h)
                     )
                     # Use try-except specifically for image configuration to catch "pyimage doesn't exist"
                     try:
@@ -1141,10 +1235,21 @@ class UIScadaMonitor(ctk.CTkFrame):
                             text_color=_COLOR_NODE_DOWN
                         )
                     else:
-                        self.lbl_vision_status.configure(
-                            text="🟢 Đang giám sát — Bình thường",
-                            text_color=_COLOR_CONNECTED
-                        )
+                        if getattr(self._vision, "window_offscreen", False):
+                            self.lbl_vision_status.configure(
+                                text="🟠 Cửa sổ SDH lấn ra ngoài màn hình — phần ngoài có thể không chụp được",
+                                text_color=Style.COLOR_WARNING
+                            )
+                        elif getattr(self._vision, "window_covered", False):
+                            self.lbl_vision_status.configure(
+                                text="🟢 Đang giám sát — cửa sổ SDH đang bị che, chụp ngầm",
+                                text_color=_COLOR_CONNECTED
+                            )
+                        else:
+                            self.lbl_vision_status.configure(
+                                text="🟢 Đang giám sát — Bình thường",
+                                text_color=_COLOR_CONNECTED
+                            )
                 else:
                     err = self._vision.get_last_error() if hasattr(self._vision, "get_last_error") else ""
                     age = self._vision.get_last_frame_age() if hasattr(self._vision, "get_last_frame_age") else None
@@ -1220,6 +1325,17 @@ class UIScadaMonitor(ctk.CTkFrame):
             image=None,
             text="Đang theo dõi ROI của cửa sổ...\nVui lòng chờ"
         )
+        # Sau vài lượt quét, ghi tình trạng chụp ra file để tiện chẩn đoán khi hình không đúng.
+        self.after(8000, self._write_capture_report)
+
+    def _write_capture_report(self):
+        try:
+            log_dir = os.path.join(_get_runtime_base_dir(), "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            with open(os.path.join(log_dir, "vision_cua_so.txt"), "w", encoding="utf-8") as f:
+                f.write(self._vision.capture_report())
+        except Exception as e:
+            print(f"[UI] Không ghi được báo cáo chụp cửa sổ: {e}")
 
     def _refresh_window_titles(self):
         """Refresh the dropdown list of visible desktop windows."""
@@ -1243,11 +1359,20 @@ class UIScadaMonitor(ctk.CTkFrame):
                 s = getattr(self, attr)
                 if int(s.get()) != secs: s.set(secs)
         self._vision.set_poll_interval(secs)
+        # Chu kỳ đổi -> nhãn số lượt quét đứng hình (quy ra giây) phải tính lại.
+        if hasattr(self, 'lbl_freeze_scans') and hasattr(self, 'slider_freeze_scans'):
+            try:
+                self.lbl_freeze_scans.configure(
+                    text=self._freeze_scans_text(int(self.slider_freeze_scans.get()))
+                )
+            except Exception:
+                pass
         print(f"[UI] Đã cập nhật Tần suất quét Vision: {secs} giây.")
 
     def _on_vision_mode_change(self, val):
         mode = "simple" if "Simple" in str(val) else "opencv"
         self._vision.set_detection_mode(mode)
+        self._update_vision_threshold_state()
         print(f"[UI] Đã chuyển đổi Chế độ Vision: {mode.upper()}")
 
     def _on_red_threshold_change(self, val):
@@ -1270,43 +1395,26 @@ class UIScadaMonitor(ctk.CTkFrame):
     def _on_freeze_scan_change(self, val):
         scans = int(float(val))
         if hasattr(self, 'lbl_freeze_scans'):
-            self.lbl_freeze_scans.configure(text=f"{scans} lượt")
+            self.lbl_freeze_scans.configure(text=self._freeze_scans_text(scans))
         self._vision.set_freeze_scan_threshold(scans)
         print(f"[UI] Cảnh báo treo ROI sau {scans} lượt quét không đổi.")
-
-    def _on_cluster_cooldown_change(self, val):
-        minutes = int(float(val))
-        if hasattr(self, 'lbl_cluster_cooldown'):
-            self.lbl_cluster_cooldown.configure(text=f"{minutes} phút")
-        self._vision.set_cluster_cooldown_seconds(minutes * 60)
-        print(f"[UI] Cooldown cô lập mỗi tuyến đứt: {minutes} phút.")
 
     def _on_freeze_detection_toggle(self):
         enabled = bool(self._freeze_detection_var.get()) if hasattr(self, '_freeze_detection_var') else True
         self._vision.set_freeze_detection_enabled(enabled)
+        # Tắt cảnh báo đứng hình thì khoá luôn thanh trượt số lượt quét.
+        if hasattr(self, 'slider_freeze_scans'):
+            try:
+                self.slider_freeze_scans.configure(state="normal" if enabled else "disabled")
+            except Exception:
+                pass
         state_text = "BẬT" if enabled else "TẮT"
         print(f"[UI] Phát hiện ROI đứng hình: {state_text}")
-
-    def _on_recheck_interval_change(self):
-        """Áp dụng thời gian báo lại (phút) từ ô nhập vào Vision monitor."""
-        if not hasattr(self, 'ent_recheck_min'):
-            return
-        raw = self.ent_recheck_min.get().strip()
-        try:
-            minutes = max(1, int(float(raw)))
-        except (ValueError, TypeError):
-            minutes = self._vision.recheck_interval_min
-            messagebox.showwarning("Giá trị không hợp lệ", "Vui lòng nhập số phút hợp lệ (số nguyên ≥ 1).")
-        # Đồng bộ lại ô nhập về giá trị đã chuẩn hóa
-        self.ent_recheck_min.delete(0, "end")
-        self.ent_recheck_min.insert(0, str(minutes))
-        self._vision.set_recheck_interval_min(minutes)
-        print(f"[UI] Thời gian báo lại sự cố Vision: {minutes} phút.")
 
     def _on_poll_change(self, val):
         secs = int(float(val))
         for attr in ['lbl_poll_val', 'lbl_poll_val_settings']:
-            if hasattr(self, attr): getattr(self, attr).configure(text=f"{secs}s")
+            if hasattr(self, attr): getattr(self, attr).configure(text=f"{secs} giây")
         self._scraper.update_poll_interval(secs)
         print(f"[UI] Chu kỳ quét SolarWinds: {secs}s")
 
@@ -1353,6 +1461,16 @@ class UIScadaMonitor(ctk.CTkFrame):
             self.btn_toggle.configure(text="▶  Bắt đầu Giám sát", fg_color=Style.COLOR_SUCCESS)
             self._set_status("⚫ Đã dừng", _COLOR_DISCONNECTED)
         else:
+            # Chưa có địa chỉ SolarWinds thì mở thẳng tab cài đặt thay vì chạy rồi báo lỗi kết nối.
+            url_entry = getattr(self, 'ent_url_link', None)
+            if url_entry is not None and not url_entry.get().strip():
+                messagebox.showwarning(
+                    "Thiếu địa chỉ SolarWinds",
+                    "Chưa có địa chỉ SolarWinds. Hãy nhập địa chỉ trong tab SolarWinds rồi bấm Bắt đầu lại.",
+                )
+                self._open_settings_drawer("solarwinds")
+                return
+
             # YÊU CẦU: Nhập Master Password trước khi bắt đầu (ATTT)
             dialog = MasterPasswordDialog(self, title="Xác thực ATTT")
             password = dialog.get_input()
@@ -1374,7 +1492,7 @@ class UIScadaMonitor(ctk.CTkFrame):
                     "url":           url_entry.get().strip() if url_entry else self._scraper.config.get("url", ""),
                     "user":          secure_creds.get("SOLARWINDS_USER", ""),
                     "password":      secure_creds.get("SOLARWINDS_PASS", ""),
-                    "poll_interval": int(poll_slider.get()) if poll_slider else self._scraper.config.get("poll_interval", 30),
+                    "poll_interval": int(poll_slider.get()) if poll_slider else self._scraper.config.get("poll_interval", _DEFAULT_SW_POLL),
                     "login_mode":    self.login_mode_var.get(),
                 }
                 self._scraper.set_config(new_cfg)
@@ -1406,7 +1524,7 @@ class UIScadaMonitor(ctk.CTkFrame):
         poll_slider = getattr(self, 'slider_poll', None)
         self._scraper.config.update({
             "url":           url_entry.get().strip() if url_entry else self._scraper.config.get("url", ""),
-            "poll_interval": int(poll_slider.get()) if poll_slider else self._scraper.config.get("poll_interval", 30),
+            "poll_interval": int(poll_slider.get()) if poll_slider else self._scraper.config.get("poll_interval", _DEFAULT_SW_POLL),
             "login_mode":    self.login_mode_var.get(),
         })
 
@@ -1422,44 +1540,50 @@ class UIScadaMonitor(ctk.CTkFrame):
 
     def _drain_external_callbacks(self):
         """Nhận callback nền và xử lý tập trung trên Tkinter main thread."""
-        combined_events = []
+        # Luôn hẹn lại nhịp kế tiếp: một lỗi khi xử lý/vẽ event không được phép
+        # làm vòng nhận sự kiện dừng hẳn (khi đó mọi cảnh báo sau sẽ im lặng).
         try:
-            while True:
-                combined_events.extend(self._event_queue.get_nowait())
-        except queue.Empty:
-            pass
+            combined_events = []
+            try:
+                while True:
+                    combined_events.extend(self._event_queue.get_nowait())
+            except queue.Empty:
+                pass
 
-        if combined_events:
-            filtered = EventFilter.filter_events(combined_events)
-            if filtered:
-                self._process_events(filtered)
+            if combined_events:
+                filtered = EventFilter.filter_events(combined_events)
+                if filtered:
+                    self._process_events(filtered)
 
-        latest_status = None
-        try:
-            while True:
-                latest_status = self._status_queue.get_nowait()
-        except queue.Empty:
-            pass
-        if latest_status is not None:
-            color = _COLOR_CONNECTED if "🟢" in latest_status else _COLOR_DISCONNECTED
-            self._set_status(latest_status, color)
-
-        self.after(100, self._drain_external_callbacks)
+            latest_status = None
+            try:
+                while True:
+                    latest_status = self._status_queue.get_nowait()
+            except queue.Empty:
+                pass
+            if latest_status is not None:
+                color = _COLOR_CONNECTED if "🟢" in latest_status else _COLOR_DISCONNECTED
+                self._set_status(latest_status, color)
+        except Exception as e:
+            print(f"[UI] Lỗi xử lý sự kiện nền: {e}")
+            self._set_status(f"🔴 Lỗi xử lý sự kiện: {str(e)[:60]}", Style.COLOR_DANGER)
+        finally:
+            self.after(100, self._drain_external_callbacks)
 
     def _alarm_key(self, event_type: str, node: str) -> tuple[str, str]:
-        normalized_node = IncidentLogger._sanitize_node(node or "").casefold()
+        normalized_node = EventFilter.normalize_node_key(node or "")
         return event_type, normalized_node
 
     def _resolve_alarm_node(self, node: str):
         """Đóng các cảnh báo nghiêm trọng thuộc đúng node vừa phục hồi."""
-        normalized_node = IncidentLogger._sanitize_node(node or "").casefold()
+        normalized_node = EventFilter.normalize_node_key(node or "")
         self._active_critical_alerts = {
             key for key in self._active_critical_alerts if key[1] != normalized_node
         }
 
     # ──────────────────────── PINNED INCIDENTS (VISION PANE) ───
     def _pin_node_key(self, node: str) -> str:
-        return IncidentLogger._sanitize_node(node or "").casefold()
+        return EventFilter.normalize_node_key(node or "")
 
     def _pin_event_key(self, event_meta: dict) -> str:
         """Tạo khóa pin riêng cho từng interface trên cùng một node."""
@@ -1546,6 +1670,25 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._pinned_incidents.pop(key, None)
         self._refresh_pinned_view()
 
+    def _clear_pinned_events(self):
+        """Bỏ toàn bộ dòng khỏi khung sự cố còn tồn (không xoá lịch sử sự kiện)."""
+        if not self._pinned_incidents:
+            return
+        if not messagebox.askyesno(
+            "Xóa sự cố còn tồn",
+            f"Bỏ cả {len(self._pinned_incidents)} dòng khỏi khung sự cố đang diễn ra?\n"
+            "Nhật ký sự kiện và file log không bị xóa.",
+        ):
+            return
+        for job in self._pinned_remove_jobs.values():
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._pinned_remove_jobs.clear()
+        self._pinned_incidents.clear()
+        self._refresh_pinned_view()
+
     def _on_pin_toggle(self):
         if not self._pin_active_var.get():
             for job in self._pinned_remove_jobs.values():
@@ -1574,6 +1717,9 @@ class UIScadaMonitor(ctk.CTkFrame):
                 self._upsert_pinned_event(match)
 
     def _refresh_pinned_view(self):
+        # Đang gom một lượt event: chưa vẽ, để cuối lượt vẽ đúng một lần.
+        if getattr(self, "_pinned_refresh_suspended", False):
+            return
         if not hasattr(self, "_pinned_items_frame"):
             return
         for widget in self._pinned_items_frame.winfo_children():
@@ -1581,42 +1727,83 @@ class UIScadaMonitor(ctk.CTkFrame):
 
         if not self._pin_active_var.get() or not self._pinned_incidents:
             self._pinned_items_frame.pack_forget()
+            pin_off = not self._pin_active_var.get()
             self._pinned_empty.configure(
-                text="Đã tắt khung pin" if not self._pin_active_var.get() else "Chưa có sự kiện pin"
+                text="Đã tắt khung pin" if pin_off else "Chưa có sự kiện pin",
+                text_color=Style.TEXT_SUB,
             )
             self._pinned_empty.pack(fill="x", padx=14, pady=12)
             self.lbl_pinned_hint.configure(text="")
             return
 
         self._pinned_empty.pack_forget()
-        self._pinned_items_frame.pack(fill="x", padx=8, pady=8)
+        self._show_pinned_items_frame()
 
-        down_count = sum(1 for e in self._pinned_incidents.values() if e["status"] == "down")
-        self.lbl_pinned_hint.configure(
-            text=f"{down_count} ĐANG MẤT KẾT NỐI" if down_count else "ĐÃ PHỤC HỒI"
-        )
+        entries = pinned_layout.sort_entries(list(self._pinned_incidents.values()))
 
-        for entry in sorted(self._pinned_incidents.values(), key=lambda e: e["time"], reverse=True):
-            self._render_pinned_item(entry)
+        # Bề rộng thật của khung; lần vẽ đầu tiên widget chưa được ánh xạ (1 px).
+        w = self._pinned_items_frame.winfo_width()
+        if w <= 1:
+            w = self.pinned_panel.winfo_width() - 30
+        if w <= 1:
+            w = 360
+        self._pinned_render_w = w
 
-    def _render_pinned_item(self, entry):
+        # Một cột: mỗi sự cố một dòng ngang đầy bề rộng, cuộn dọc khi quá dài.
+        for entry in entries:
+            row = self._render_pinned_item(entry, w)
+            row.pack(fill="x", pady=3)
+
+        down_count = sum(1 for entry in entries if entry.get("status") == "down")
+        if down_count:
+            self.lbl_pinned_hint.configure(
+                text=f"{down_count} ĐANG TỒN TẠI",
+                text_color=Style.COLOR_DANGER,
+            )
+        else:
+            self.lbl_pinned_hint.configure(text="ĐÃ PHỤC HỒI", text_color=Style.COLOR_SUCCESS)
+
+    def _render_pinned_item(self, entry, panel_w: int = 360):
+        """Tạo widget DÒNG cho một sự cố và TRẢ VỀ nó (không tự đặt vị trí)."""
         is_down = entry["status"] == "down"
         icon, incident_label, incident_color = self._pinned_incident_style(entry)
         color = incident_color if is_down else Style.COLOR_SUCCESS
 
-        row = ctk.CTkFrame(self._pinned_items_frame, fg_color=Style.BG_CARD, corner_radius=8,
-                            border_color=color, border_width=1)
-        row.pack(fill="x", pady=3)
+        row = ctk.CTkFrame(self._pinned_items_frame, fg_color=Style.BG_CARD,
+                           corner_radius=8, border_color=color, border_width=1)
+
+        clock = pinned_layout.short_time(entry.get("time", ""))
+        if panel_w >= 520:
+            right_text = incident_label if is_down else f"{incident_label} • ĐÃ PHỤC HỒI"
+            max_px = max(90, panel_w - (230 if is_down else 320))
+        else:
+            if is_down:
+                right_text = f"{pinned_layout.short_label(entry.get('types', set()))} {clock}".strip()
+            else:
+                right_text = f"ĐÃ UP {clock}".strip()
+            max_px = max(90, panel_w - 165)
+        # Nút xoá riêng dòng này khỏi khung (không xoá lịch sử sự kiện).
+        ctk.CTkButton(
+            row, text="✕", width=24, height=22, corner_radius=6,
+            fg_color="transparent", hover_color=Style.COLOR_DANGER,
+            text_color=Style.TEXT_SUB, font=Style.FONT_BOLD_11,
+            command=lambda k=entry["pin_key"]: self._delete_pinned_event(k),
+        ).pack(side="right", padx=(0, 6))
+        ctk.CTkLabel(
+            row, text=right_text, font=Style.FONT_BOLD_11, text_color=color
+        ).pack(side="right", padx=(10, 4))
 
         state_icon = "✓" if not is_down else icon
-        ctk.CTkLabel(row, text=f"{state_icon} {entry.get('display_target') or entry['node']}", font=Style.FONT_BOLD_11,
-                     text_color=color, anchor="w").pack(side="left", padx=10, pady=6)
-
-        status_text = "MẤT KẾT NỐI" if is_down else "ĐÃ PHỤC HỒI"
+        target_text = f"{state_icon} {entry.get('display_target') or entry.get('node', '')}"
         ctk.CTkLabel(
-            row, text=f"{incident_label} • {status_text}", font=Style.FONT_BOLD_11, text_color=color
-        ).pack(side="right", padx=10)
-        self._bind_pinned_context_menu(row, entry["pin_key"])
+            row,
+            text=self._truncate_to_width(target_text, Style.FONT_BOLD_11, max_px),
+            font=Style.FONT_BOLD_11, text_color=color, anchor="w",
+        ).pack(side="left", padx=10, pady=6)
+
+        title = entry.get("display_target") or entry.get("node", "")
+        self._bind_pinned_context_menu(row, entry["pin_key"], title=title)
+        return row
 
     @staticmethod
     def _pinned_incident_style(entry):
@@ -1630,9 +1817,13 @@ class UIScadaMonitor(ctk.CTkFrame):
             return "🔌", "INTERFACE DOWN", Style.COLOR_WARNING
         return "●", "NODE DOWN", Style.COLOR_DANGER
 
-    def _bind_pinned_context_menu(self, row, key: str):
+    def _bind_pinned_context_menu(self, row, key: str, title: str = ""):
         """Gắn menu chuột phải xóa riêng dòng đang được pin."""
         menu = tk.Menu(row, tearoff=0)
+        if title:
+            # Dòng đầu chỉ để ĐỌC tên đầy đủ khi ô bị cắt chữ.
+            menu.add_command(label=title, state="disabled")
+            menu.add_separator()
         menu.add_command(label="🗑 Xóa sự kiện pin", command=lambda: self._delete_pinned_event(key))
 
         def show_menu(event):
@@ -1664,17 +1855,31 @@ class UIScadaMonitor(ctk.CTkFrame):
         ]
 
         self._incidents = list(reversed(events))
-        for event in events:
-            if not event["is_ack"] and event["event_type"] in _PINNED_EVENT_TYPES:
-                if event["event_type"] in _CRITICAL_EVENT_TYPES:
-                    self._active_critical_alerts.add(
-                        self._alarm_key(event["event_type"], event["node"])
-                    )
-                self._upsert_pinned_event(event)
-            elif event["event_type"] == TYPE_UP:
-                self._resolve_alarm_node(event["node"])
-                self._mark_pinned_recovered(event)
-        self._seed_pinned_from_active()
+        # Cả lượt khôi phục chỉ vẽ lại khung sự cố MỘT lần ở cuối.
+        self._pinned_refresh_suspended = True
+        try:
+            for event in events:
+                if not event["is_ack"] and event["event_type"] in _PINNED_EVENT_TYPES:
+                    if event["event_type"] in _CRITICAL_EVENT_TYPES:
+                        self._active_critical_alerts.add(
+                            self._alarm_key(event["event_type"], event["node"])
+                        )
+                    self._upsert_pinned_event(event)
+                elif event["event_type"] == TYPE_UP:
+                    self._resolve_alarm_node(event["node"])
+                    self._mark_pinned_recovered(event)
+            self._seed_pinned_from_active()
+        finally:
+            self._pinned_refresh_suspended = False
+        # Sự cố cũ vừa nạp từ file log: đưa vào bộ phát âm thanh ở trạng thái tắt
+        # tiếng để không hú còi ngay khi mở ứng dụng.
+        adopt_silenced = getattr(self._audio, "adopt_silenced", None)
+        if callable(adopt_silenced):
+            try:
+                adopt_silenced(set(self._active_critical_alerts))
+            except Exception as e:
+                print(f"[UI] Lỗi nạp sự cố cũ vào bộ phát âm thanh: {e}")
+        self._refresh_pinned_view()
         self._rebuild_filtered_view()
         self._refresh_stats()
 
@@ -1683,26 +1888,35 @@ class UIScadaMonitor(ctk.CTkFrame):
         fresh_events = []
         needs_full_rebuild = False
         # 1. Ghi log + cập nhật state + đưa vào danh sách nội bộ (chưa vẽ UI, chưa phát âm)
-        for ev in grouped_events:
-            self._logger.log_incident(ev)
-            etype = ev.get("event_type", "")
-            node  = ev.get("node", "")
-            if etype in _CRITICAL_EVENT_TYPES:
-                self._active_critical_alerts.add(self._alarm_key(etype, node))
-                self._upsert_pinned_event(ev)
-            elif etype == TYPE_INTERFACE:
-                self._upsert_pinned_event(ev)
-            elif etype == TYPE_UP:
-                self._resolve_alarm_node(node)
-                self._mark_pinned_recovered(ev)
-            is_fresh, truncated = self._add_row(ev, rebuild=False)
-            if is_fresh:
-                fresh_events.append(ev)
-            else:
-                # Event bị gộp vào dòng neighbor đã render sẵn -> badge/message
-                # của dòng đó đã đổi, phải rebuild toàn bộ mới cập nhật đúng.
-                needs_full_rebuild = True
-            needs_full_rebuild = needs_full_rebuild or truncated
+        # Cả lượt event chỉ vẽ lại khung sự cố MỘT lần ở cuối vòng lặp.
+        self._pinned_refresh_suspended = True
+        try:
+            for ev in grouped_events:
+                self._logger.log_incident(ev)
+                etype = ev.get("event_type", "")
+                node  = ev.get("node", "")
+                if etype in _CRITICAL_EVENT_TYPES:
+                    self._active_critical_alerts.add(self._alarm_key(etype, node))
+                    self._upsert_pinned_event(ev)
+                elif etype == TYPE_INTERFACE:
+                    self._upsert_pinned_event(ev)
+                elif etype == TYPE_UP:
+                    # Up của MỘT CỔNG chỉ gỡ mục ghim của cổng đó; cảnh báo Node Down
+                    # (và còi) của trạm chỉ đóng khi chính node/SDH báo Up.
+                    if EventFilter.describe_target(ev)["target_type"] != "interface":
+                        self._resolve_alarm_node(node)
+                    self._mark_pinned_recovered(ev)
+                is_fresh, truncated = self._add_row(ev, rebuild=False)
+                if is_fresh:
+                    fresh_events.append(ev)
+                else:
+                    # Event bị gộp vào dòng neighbor đã render sẵn -> badge/message
+                    # của dòng đó đã đổi, phải rebuild toàn bộ mới cập nhật đúng.
+                    needs_full_rebuild = True
+                needs_full_rebuild = needs_full_rebuild or truncated
+        finally:
+            self._pinned_refresh_suspended = False
+        self._refresh_pinned_view()
 
         # 2. Vẽ event mới lên nhật ký TRƯỚC khi phát âm thanh. Khi có event bị
         # gộp vào dòng cũ hoặc danh sách vừa bị cắt bớt, phải rebuild toàn bộ
@@ -1720,43 +1934,40 @@ class UIScadaMonitor(ctk.CTkFrame):
         # 3. Phát âm thanh sau khi event đã hiển thị, để không bị chen trước UI.
         # Các event neighbor bị gộp vào dòng đã tồn tại (is_fresh=False) không
         # phát lại âm thanh vì cảnh báo đó vẫn đang kêu liên tục.
-        for ev in fresh_events:
-            self._play_sound_windows(ev.get("event_type", ""), ev.get("node", ""))
+        # MỘT lời gọi cho cả lượt: bộ phát âm thanh tự gộp beep/giọng nói và tự
+        # quyết định còi theo đúng danh sách sự cố nghiêm trọng còn tồn tại.
+        if fresh_events:
+            self._notify_audio([
+                (ev.get("event_type", ""), ev.get("node", ""), EventFilter.voice_kind(ev))
+                for ev in fresh_events
+            ])
 
         print(f"[UI] Đã cập nhật {len(fresh_events)}/{len(grouped_events)} sự cố mới lên bảng.")
 
-    def _play_sound_windows(self, event_type: str, node: str = ""):
-        """Phát âm thanh + giọng nói thông báo thông qua Audio Engine V3.
+    def _notify_audio(self, events):
+        """Gửi MỘT lượt event cho bộ phát âm thanh kèm danh sách sự cố còn tồn tại.
 
-        Âm thanh được đẩy sang background thread để KHÔNG chặn UI thread —
-        nhờ đó cảnh báo hiển thị lên bảng ĐỒNG THỜI với lúc âm thanh phát ra,
-        thay vì phải chờ MCI mở/phát file xong mới render.
+        `events`: list (event_type, node) của đúng lượt này. Bộ phát âm thanh tự
+        bật/tắt còi, phát một tiếng cảnh báo / một tiếng phục hồi và đọc một câu
+        tóm tắt cho cả lượt; giao diện KHÔNG tạo luồng cho âm thanh nữa.
         """
         try:
-            muted = self._audio.is_muted(event_type) if hasattr(self._audio, "is_muted") else False
-            keep_siren = event_type == TYPE_UP and bool(self._active_critical_alerts)
-            # Phát âm thanh song song, không block việc render cảnh báo.
-            threading.Thread(
-                target=self._audio.trigger,
-                kwargs={
-                    "event_type": event_type,
-                    "node": node,
-                    "allow_recovery_sound": not keep_siren,
-                },
-                daemon=True,
-            ).start()
-            if keep_siren:
-                print(
-                    f"[UI] Đã ghi nhận phục hồi {node}, nhưng còn "
-                    f"{len(self._active_critical_alerts)} cảnh báo nghiêm trọng; giữ nguyên còi."
-                )
-                return
-            if event_type in _CRITICAL_EVENT_TYPES and not muted:
-                self._activate_siren_ui()
-            elif event_type == TYPE_UP:
-                self._clear_siren_ui()
+            self._audio.notify(list(events), set(self._active_critical_alerts))
         except Exception as e:
             print(f"[UI] Lỗi gửi tín hiệu âm thanh: {e}")
+        self._sync_siren_ui()
+
+    def _sync_siren_ui(self):
+        """Đồng bộ chỉ báo còi trên giao diện theo trạng thái thật của bộ phát âm thanh."""
+        siren_on = bool(getattr(self._audio, "siren_active", False))
+        if siren_on and not self._siren_active:
+            self._activate_siren_ui()
+        elif not siren_on and self._siren_active:
+            self._clear_siren_ui()
+
+    def _play_sound_windows(self, event_type: str, node: str = ""):
+        """Giữ tên cũ cho tương thích; chuyển thẳng một event cho bộ phát âm thanh."""
+        self._notify_audio([(event_type, node)])
 
     def _activate_siren_ui(self):
         """Cập nhật UI khi siren đang kích hoạt."""
@@ -1871,7 +2082,7 @@ class UIScadaMonitor(ctk.CTkFrame):
                 family = font_spec[0]
                 size = font_spec[1] if len(font_spec) > 1 else 12
                 weight = font_spec[2] if len(font_spec) > 2 else "normal"
-                f = tkfont.Font(family=family, size=size, weight=weight)
+                f = tkfont.Font(family=family, size=-abs(int(size)), weight=weight)
                 self._measure_font_cache[key] = f
             if f.measure(text) <= max_px:
                 return text
@@ -2089,8 +2300,8 @@ class UIScadaMonitor(ctk.CTkFrame):
             self._active_critical_alerts.discard(
                 self._alarm_key(ev.get("event_type", ""), ev.get("node", ""))
             )
-            if not self._active_critical_alerts:
-                self._kill_all_alerts()
+            self._audio.sync_active(set(self._active_critical_alerts))
+            self._sync_siren_ui()
         if ev.get("event_type") in (TYPE_SDH_DOWN, TYPE_SDH_STUCK):
             self._vision.ack_all_active()
         # Tô lại màu ACK tại chỗ thay vì rebuild toàn bộ danh sách.
@@ -2119,6 +2330,13 @@ class UIScadaMonitor(ctk.CTkFrame):
             ev.get("node", ""),
             ev.get("event_type", ""),
         )
+        if ev.get("event_type") in _CRITICAL_EVENT_TYPES and not ev.get("is_ack"):
+            # Sự cố nghiêm trọng chưa xác nhận bị xoá → còi phải theo danh sách mới.
+            self._active_critical_alerts.discard(
+                self._alarm_key(ev.get("event_type", ""), ev.get("node", ""))
+            )
+            self._audio.sync_active(set(self._active_critical_alerts))
+            self._sync_siren_ui()
         try:
             self._incidents.remove(ev)
         except ValueError:
@@ -2146,6 +2364,8 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._active_critical_alerts.clear()
         self._vision.ack_all_active()
         self._kill_all_alerts()
+        self._audio.sync_active(set())
+        self._sync_siren_ui()
         self._refresh_stats()
         # Ghi CSV ở luồng nền để không chặn UI khi file log lớn.
         threading.Thread(
@@ -2165,11 +2385,13 @@ class UIScadaMonitor(ctk.CTkFrame):
         KILL SWITCH — Dừng ngay lập tức:
         - winsound siren (SND_PURGE)
         - TTS queue (clear + restart worker)
+        Các sự cố đang tồn tại được ghi nhớ là đã tắt tiếng.
         """
         self._audio.kill_switch()
-        self._siren_active = False
-        self._show_siren_indicator(False)
-        self._stop_blink()
+        self._sync_siren_ui()
+        if self._siren_active:
+            # Đối tượng âm thanh không có `siren_active` → vẫn phải tắt chỉ báo còi.
+            self._clear_siren_ui()
         print("[UI] Kill switch: Đã dừng tất cả âm thanh và giọng nói.")
 
     # Alias để tương thích với scada_local_monitor.py
@@ -2285,6 +2507,20 @@ class UIScadaMonitor(ctk.CTkFrame):
         for w in self.keyword_scroll.winfo_children(): w.destroy()
         for i, kw in enumerate(sorted(EventFilter.keyword_blacklist)):
             self._make_filter_tag(self.keyword_scroll, kw, self._remove_from_keyword_blacklist, i)
+        # Dòng trạng thái: whitelist khác rỗng nghĩa là CHỈ giám sát các trạm trong đó.
+        if hasattr(self, 'lbl_filter_state'):
+            whitelist_count = len(EventFilter.node_whitelist)
+            if whitelist_count:
+                self.lbl_filter_state.configure(
+                    text=f"⚠ Đang CHỈ giám sát {whitelist_count} trạm trong danh sách đầu; mọi trạm khác bị bỏ qua.",
+                    text_color=Style.COLOR_WARNING,
+                )
+            else:
+                self.lbl_filter_state.configure(
+                    text=(f"Đang giám sát tất cả các trạm, trừ {len(EventFilter.node_blacklist)} trạm bỏ qua "
+                          f"và {len(EventFilter.keyword_blacklist)} từ khóa."),
+                    text_color=Style.TEXT_SUB,
+                )
 
     def _make_filter_tag(self, parent, text, remove_callback, row):
         tag = ctk.CTkFrame(parent, fg_color=("gray85", "#2d3436"), corner_radius=8)
@@ -2319,6 +2555,27 @@ class UIScadaMonitor(ctk.CTkFrame):
         # Gọi trigger cảnh báo Node Down giả lập
         self._audio.trigger(TYPE_NODE, node="SW-TEST-TRAM-ABC")
         self.after(3000, self._audio.stop_siren)
+
+    def _test_alert_sound(self, event_type: str):
+        """Nghe thử đúng âm thanh của một loại cảnh báo trong danh sách."""
+        try:
+            if event_type in _CRITICAL_EVENT_TYPES:
+                self._audio.start_siren(event_type)
+                self.after(3000, self._end_sound_test)
+            elif event_type == TYPE_INTERFACE:
+                self._audio.beep_warning(event_type)
+            elif event_type == TYPE_UP:
+                self._audio.play_success_chime(event_type)
+        except Exception as e:
+            print(f"[UI] Lỗi thử âm thanh {event_type}: {e}")
+
+    def _end_sound_test(self):
+        """Hết lượt nghe thử: tắt còi thử rồi trả còi lại cho sự cố thật đang tồn tại."""
+        try:
+            self._audio.stop_siren()
+            self._audio.sync_active(set(self._active_critical_alerts))
+        except Exception as e:
+            print(f"[UI] Lỗi kết thúc thử âm thanh: {e}")
 
     # Consolidated handlers moved to top group (~line 740)
 
@@ -2386,6 +2643,12 @@ class UIScadaMonitor(ctk.CTkFrame):
     def _set_status(self, text, color=_COLOR_DISCONNECTED):
         try:
             self.lbl_status.configure(text=text, text_color=color)
+        except Exception:
+            pass
+        # Trạng thái thật của phiên giám sát, hiện ngay trong tab SolarWinds.
+        try:
+            if hasattr(self, 'lbl_sw_state'):
+                self.lbl_sw_state.configure(text=text, text_color=color)
         except Exception:
             pass
 
@@ -2588,16 +2851,11 @@ class UIScadaMonitor(ctk.CTkFrame):
 
             current_poll    = int(poll_slider.get())    if poll_slider    else 5
             current_mode    = ("simple" if "Simple" in mode_box.get() else "opencv") if mode_box else "opencv"
-            current_min_len = int(line_slider.get())    if line_slider    else 70
+            current_min_len = int(line_slider.get())    if line_slider    else _DEFAULT_MIN_LINE
             freeze_slider    = getattr(self, 'slider_freeze_scans', None)
-            current_freeze_scans = int(freeze_slider.get()) if freeze_slider else 6
+            current_freeze_scans = int(freeze_slider.get()) if freeze_slider else _DEFAULT_FREEZE_SCANS
             freeze_enabled_var = getattr(self, '_freeze_detection_var', None)
             current_freeze_enabled = bool(freeze_enabled_var.get()) if freeze_enabled_var else True
-            recheck_entry = getattr(self, 'ent_recheck_min', None)
-            try:
-                current_recheck_min = max(1, int(float(recheck_entry.get()))) if recheck_entry else self._vision.recheck_interval_min
-            except (ValueError, TypeError):
-                current_recheck_min = self._vision.recheck_interval_min
 
             # Ap dung cho Backend truoc khi khoi dong
             self._vision.set_poll_interval(current_poll)
@@ -2605,7 +2863,6 @@ class UIScadaMonitor(ctk.CTkFrame):
             self._vision.set_min_line_length(current_min_len)
             self._vision.set_freeze_scan_threshold(current_freeze_scans)
             self._vision.set_freeze_detection_enabled(current_freeze_enabled)
-            self._vision.set_recheck_interval_min(current_recheck_min)
 
             if self._vision.is_running():
                 self._vision.stop()

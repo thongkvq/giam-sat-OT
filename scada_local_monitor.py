@@ -70,6 +70,10 @@ def main():
         print(f"{APP_NAME} {APP_VERSION}")
         return
 
+    if "--selfcheck" in sys.argv:
+        import selfcheck
+        sys.exit(selfcheck.run())
+
     # 1. Khởi tạo Bảo mật (Master Password)
     try:
         import security.config_crypto as crypto
