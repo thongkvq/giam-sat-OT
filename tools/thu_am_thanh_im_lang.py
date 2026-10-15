@@ -1,4 +1,14 @@
-"""Giao diện thật + bộ phát âm thanh THẬT ở âm lượng 0 (không tiếng), log tạm. Ghi lại lệnh âm thanh theo từng bước."""
+"""Giao diện thật + bộ phát âm thanh THẬT ở âm lượng 0 (không tiếng), log tạm. Ghi lại lệnh âm thanh theo từng bước.
+
+Dùng để nghiệm thu "không nuốt tiếng" (audio engine V5 — nhiều kênh MCI chồng nhau):
+- Bước 1/2: mỗi lượt Interface Down phải có ĐÚNG MỘT lệnh ("warning", "INTERFACE_DOWN"),
+  kể cả khi lượt trước vừa phát xong — không còn khoảng cách tối thiểu 8 giây.
+- Bước 3: lượt vừa có Node Down vừa có Interface Down phải có CẢ ("siren", …) LẪN
+  ("warning", "INTERFACE_DOWN") — tiếng cổng chồng lên còi, còi không bị dừng lại.
+- Bước 5/8: lượt có phục hồi phải có ("chime", …) kể cả khi còi đang hú.
+- Bước 7: bấm TẮT CHUÔNG = lệnh ("stop",): dừng MỌI tiếng và huỷ lịch cảnh báo còn lại.
+- Bước 10: hết sự cố ⇒ ("stop_siren",) chỉ tắt kênh còi.
+"""
 import os, sys, tempfile, time, shutil
 from datetime import datetime, timedelta
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

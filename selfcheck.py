@@ -109,7 +109,7 @@ def _check_resources():
     res = _resource_dir()
     fonts = [f for f in os.listdir(os.path.join(res, "fonts")) if f.lower().endswith(".ttf")]
     sounds = sorted(os.listdir(os.path.join(res, "assets", "sounds")))
-    missing = [n for n in ("node_down.mp3", "interface_down.mp3", "success.mp3") if n not in sounds]
+    missing = [n for n in ("node_down.mp3", "interface_down.mp3", "success.mp3", "recovery.mp3") if n not in sounds]
     if missing or not fonts:
         raise RuntimeError(f"thiếu tài nguyên: {missing or 'fonts'}")
     return f"{len(fonts)} font, âm thanh: {', '.join(sounds)}"
@@ -125,7 +125,8 @@ def _check_voice():
         raise RuntimeError("không nạp được SAPI (comtypes)")
     try:
         took = []
-        for counts in ({"NODE_DOWN": 1}, {"INTERFACE_UP": 1}):
+        for counts in ({"NODE_DOWN": 1}, {"MONITOR_LOST": 1},
+                       {"INTERFACE_UP": 1}, {"MONITOR_UP": 1}):
             before, started = voice.spoken, time.time()
             voice.announce_counts(counts)
             while voice.spoken == before and time.time() - started < 15:
@@ -137,7 +138,7 @@ def _check_voice():
         voice.stop()
     if min(took) < 0.4:
         raise RuntimeError(f"có câu bị bỏ qua không đọc (thời gian {took})")
-    return f"đọc được 2 câu liên tiếp ({took[0]:.1f}s, {took[1]:.1f}s), giọng {voice.voice_name}"
+    return f"đọc được {len(took)} câu liên tiếp ({took[0]:.1f}s, {took[1]:.1f}s), giọng {voice.voice_name}"
 
 
 def _check_browser():

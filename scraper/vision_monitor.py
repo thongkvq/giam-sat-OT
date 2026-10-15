@@ -300,7 +300,46 @@ _FREEZE_SAMPLE_STEP = 8
 
 # Số lượt quét liên tiếp một cụm đã biết được phép vắng mặt trước khi coi là
 # đã phục hồi (xoá cooldown/ACK). Tránh mất dấu 1 lượt do nhiễu mà báo lại.
+# Từ khi có luật "chỉ phục hồi khi ĐỌC ĐƯỢC tuyến đã xanh", hằng số này là số
+# lượt liên tiếp đọc được XANH cần thiết để gỡ cô lập một tuyến.
 _CLUSTER_MISS_LIMIT = 3
+
+# ─── Ngưỡng màu của tuyến (đỏ tươi / xanh lá) ─────────────────────────────────
+# Bản đồ có một tỉnh tô đỏ sẫm/mận (HSV V 110-160, S 70-185, ví dụ RGB (110,30,31)).
+# Chỗ tuyến XANH chạy qua vùng đó, các pixel viền trộn xanh-với-đỏ-sẫm rơi đúng
+# dải hue đỏ và bị mask cũ (V >= 80) nhận là "đường đỏ" → báo động giả (09:51,
+# 10:44, 11:03) rồi "phục hồi" giả khi nó biến mất (11:04). Tuyến đứt thật thì
+# đỏ tươi: lõi RGB (255,0,0) — V >= 230, S >= 235; pixel viền mờ cũng còn V >= 206.
+# Vì vậy chỉ nhận màu đỏ từ V >= 200 trở lên để bỏ hẳn vùng đỏ sẫm của bản đồ.
+_RED_MIN_VALUE = 200            # V tối thiểu của mask đỏ (trước đây 80)
+_RED_MIN_SAT   = 80             # S tối thiểu — giữ như cũ
+_RED_HUE_LOW   = (0, 12)        # dải hue đỏ 1 (giữ như cũ)
+_RED_HUE_HIGH  = (160, 180)     # dải hue đỏ 2 (giữ như cũ)
+# Tuyến bình thường trên bản đồ luôn XANH: RGB (0,255,0) — H 60.
+_GREEN_HUE     = (45, 75)
+_GREEN_MIN_SAT = 150
+_GREEN_MIN_VAL = 150
+
+# Đọc trạng thái một tuyến: bỏ ~15px mỗi đầu (chỗ biểu tượng node), lấy mẫu dọc
+# phần còn lại, mỗi vị trí soi cả dải ±3px ngang tuyến (tuyến vẽ dày, mép lệch).
+_READ_END_SKIP_PX   = 15
+_READ_CROSS_BAND_PX = 3
+_READ_MIN_FRACTION  = 0.6       # >= 60% vị trí lấy mẫu có màu đó thì coi là màu đó
+
+# Tuyến đang bị cô lập mà đọc mãi không ra màu (cửa sổ bị che, nội dung khác,
+# ảnh trắng) thì bỏ theo dõi sau ~30 phút — KHÔNG phát event phục hồi, vì chưa
+# hề thấy nó phục hồi.
+_UNREADABLE_DROP_SECONDS = 30 * 60
+
+# Khởi động lại (chọn lại ROI: stop → set_region → start) không phải là phục hồi:
+# trong confirm_scans + 2 lượt quét đầu còn nhận lại tuyến đang cô lập, không báo
+# động lại.
+_RESTART_ADOPT_EXTRA_SCANS = 2
+
+# ─── Log quyết định của Vision ───────────────────────────────────────────────
+_VISION_LOG_NAME      = "vision_sdh.log"
+_VISION_LOG_MAX_BYTES = 1024 * 1024     # ~1 MB
+_VISION_LOG_BACKUPS   = 3               # giữ vision_sdh.log.1 … .3
 # Số lần lấy cửa sổ nguồn thất bại liên tiếp trước khi báo mất cửa sổ.
 _SOURCE_FAIL_LIMIT = 3
 # Ảnh chụp ngầm được coi là giống ảnh màn hình khi độ lệch trung bình (thang 0..255) dưới mức này.
@@ -523,13 +562,21 @@ class VisionMonitor:
         self._unchanged_scans = 0
         self._last_error = ""
         self._last_frame_time = 0.0
-        # Các tuyến đỏ đang theo dõi. Mỗi phần tử: {seg, seen, missing, alarmed}.
-        #   seg     : (x1, y1, x2, y2) phạm vi đã biết của tuyến trong ảnh ROI
-        #   seen    : số lượt quét đã thấy; đủ confirm_scans thì báo động một lần
-        #   missing : số lượt quét liên tiếp không thấy; đủ _CLUSTER_MISS_LIMIT thì coi là phục hồi
-        #   alarmed : đã báo động (và đang bị cô lập) hay chưa
+        # Các tuyến đỏ đang theo dõi. Mỗi phần tử: {seg, seen, missing, alarmed,
+        # green_scans, unreadable_since, last_read}.
+        #   seg              : (x1, y1, x2, y2) phạm vi đã biết của tuyến trong ảnh ROI
+        #   seen             : số lượt quét đã thấy; đủ confirm_scans thì báo động một lần
+        #   missing          : số lượt quét liên tiếp không thấy tuyến trong ảnh
+        #   alarmed          : đã báo động (và đang bị cô lập) hay chưa
+        #   green_scans      : số lượt liên tiếp ĐỌC ĐƯỢC tuyến đã xanh trở lại
+        #   unreadable_since : mốc thời gian bắt đầu đọc không ra màu (None nếu đang đọc được)
+        #   last_read        : lần đọc gần nhất ("seen" khi còn thấy trong ảnh) để chỉ ghi log khi đổi
         self._lines: list = []
         self._pending_debug = None
+        # Nhận lại tuyến đang cô lập sau khi khởi động lại (xem start()).
+        self._adopting_restart = False
+        self._scans_since_start = 0
+        self._vision_log_max_bytes = _VISION_LOG_MAX_BYTES
         # Trạng thái cửa sổ nguồn (khi gắn ROI theo cửa sổ)
         self._source_lost = False
         self._source_fail_count = 0
@@ -560,6 +607,7 @@ class VisionMonitor:
             "height": height,
         }
         _log(f"[Vision] Vùng giám sát: top={top}, left={left}, w={width}, h={height}")
+        self._vlog(f"Đặt vùng giám sát: top={top}, left={left}, w={width}, h={height}")
 
     def set_detection_mode(self, mode: str):
         """Chuyển chế độ phát hiện: 'simple' hoặc 'opencv'."""
@@ -682,7 +730,13 @@ class VisionMonitor:
 
         self._stop_event.clear()
         self._is_running        = True
-        self._is_currently_down = False
+        # Tuyến còn đứt thì chọn lại ROI (stop → set_region → start) KHÔNG phải là
+        # phục hồi. Nếu cảnh báo SDH còn mở, giữ nguyên trạng thái đang đứt và nhận
+        # lại các tuyến đang cô lập trong vài lượt quét đầu — không báo động lại.
+        still_down = bool(self._is_currently_down or any(line["alarmed"] for line in self._lines))
+        self._is_currently_down = still_down
+        self._adopting_restart  = still_down
+        self._scans_since_start = 0
         self._incident_count    = 0
         self._clear_count       = 0
         self._lines             = []    # Bắt đầu lại: chưa theo dõi tuyến nào
@@ -699,6 +753,12 @@ class VisionMonitor:
         )
         self._thread.start()
         _log(f"[Vision] Đã khởi động — mode={self.detection_mode}, poll={self.poll_interval}s")
+        self._vlog(f"Khởi động giám sát — mode={self.detection_mode}, poll={self.poll_interval}s, "
+                   f"vùng={self.monitor_region}")
+        if still_down:
+            _log("[Vision] Cảnh báo SDH vẫn đang mở — nhận lại tuyến đang cô lập sau khi khởi động lại.")
+            self._vlog(f"Còn cảnh báo SDH đang mở khi khởi động lại — nhận lại tuyến đang cô lập "
+                       f"trong {self.confirm_scans + _RESTART_ADOPT_EXTRA_SCANS} lượt quét đầu, không báo động lại")
 
     def stop(self):
         """Dừng thread giám sát."""
@@ -709,6 +769,7 @@ class VisionMonitor:
             except: pass
         self._thread = None
         _log("[Vision] Đã dừng giám sát SDH.")
+        self._vlog(f"Dừng giám sát SDH (còn {self._incident_count} tuyến đang cô lập)")
 
     def is_running(self) -> bool:
         return self._is_running and (self._thread is not None and self._thread.is_alive())
@@ -737,6 +798,30 @@ class VisionMonitor:
     #   INTERNAL — MAIN LOOP
     # ──────────────────────────────────────────────────────────────────────────
 
+    def _rotate_vision_log(self, path: str):
+        """File log Vision > ~1 MB thì đổi thành .1, .2, .3 (bản .3 cũ nhất bị bỏ)."""
+        try:
+            if not os.path.exists(path) or os.path.getsize(path) < self._vision_log_max_bytes:
+                return
+            for index in range(_VISION_LOG_BACKUPS - 1, 0, -1):
+                older, newer = f"{path}.{index + 1}", f"{path}.{index}"
+                if os.path.exists(newer):
+                    os.replace(newer, older)
+            os.replace(path, path + ".1")
+        except Exception:
+            pass
+
+    def _vlog(self, message: str):
+        """Ghi một quyết định của Vision ra logs/vision_sdh.log (stdout vẫn in như cũ)."""
+        entry = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}\n"
+        try:
+            path = os.path.join(self._log_dir, _VISION_LOG_NAME)
+            self._rotate_vision_log(path)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(entry)
+        except Exception:
+            pass
+
     def _run_loop(self):
         """Vòng lặp chính — chụp ảnh và phân tích mỗi poll_interval giây."""
         with _mss_mod.mss() as sct:
@@ -755,6 +840,7 @@ class VisionMonitor:
                     except Exception as e:
                         self._last_error = str(e)
                         _log(f"[Vision] Lỗi phân tích frame: {e}")
+                        self._vlog(f"LỖI phân tích frame: {e}")
 
                 # Chờ đến lần tiếp theo (có thể bị interrupt bởi stop_event)
                 self._stop_event.wait(self.poll_interval)
@@ -772,7 +858,10 @@ class VisionMonitor:
         # 1. Chụp. Cửa sổ đang gắn mà không bị che thì chụp vùng màn hình (đúng những gì
         #    người trực nhìn thấy, đủ mọi lớp). Bị chính ứng dụng này đè lên thì chụp ngầm.
         screenshot, self._pending_shot = self._pending_shot, None
+        previous_source = self.capture_source
         self.capture_source = "window" if screenshot is not None else "screen"
+        if previous_source and previous_source != self.capture_source:
+            self._vlog(f"Đổi cách chụp: {previous_source} → {self.capture_source}")
         if screenshot is None:
             screenshot = sct.grab(self.monitor_region)
             self._learn_compose_trust(screenshot)
@@ -810,10 +899,14 @@ class VisionMonitor:
             pil_img = None
 
         # 3. Phân tích — trả về list[(cx, cy)] cho từng cụm phát hiện
+        #    `analysed` là đúng khung hình đã phân tích, để bước sau ĐỌC LẠI màu
+        #    dọc tuyến đang bị cô lập (chỉ chế độ OpenCV mới có hình học tuyến).
+        analysed = None
         if self.detection_mode == "simple" and _PIL_AVAILABLE and _NP_AVAILABLE and pil_img:
             clusters = self._analyze_simple(pil_img)
         elif self.detection_mode == "opencv" and _CV2_AVAILABLE:
             clusters = self._analyze_opencv(screenshot)
+            analysed = screenshot
         elif _PIL_AVAILABLE and _NP_AVAILABLE and pil_img:
             # Fallback về simple nếu opencv chưa có
             clusters = self._analyze_simple(pil_img)
@@ -825,10 +918,11 @@ class VisionMonitor:
         if clusters is None:
             self._last_error = "Lỗi phân tích ảnh ROI"
             _log("[Vision] Lỗi phân tích ảnh ROI — bỏ qua lượt quét này.")
+            self._vlog("LỖI phân tích ảnh ROI — bỏ qua lượt quét này, không kết luận phục hồi")
             return False
 
         # 5. Logic báo động theo từng cụm
-        self._process_detection(clusters)
+        self._process_detection(clusters, analysed)
         return True
 
     def _track_roi_freeze(self, screenshot):
@@ -1119,6 +1213,8 @@ class VisionMonitor:
             if self._source_fail_count >= _SOURCE_FAIL_LIMIT and not self._source_lost:
                 self._source_lost = True
                 _log(f"[Vision] MẤT CỬA SỔ SDH: {detail} — đang không giám sát được.")
+                self._vlog(f"MẤT CỬA SỔ SDH: {detail} — không giám sát được "
+                           f"(sau {self._source_fail_count} lượt thất bại)")
                 if self.on_sdh_event:
                     ev = {
                         "time":       datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
@@ -1134,6 +1230,7 @@ class VisionMonitor:
         if self._source_lost:
             self._source_lost = False
             _log("[Vision] Đã thấy lại cửa sổ SDH — tiếp tục giám sát.")
+            self._vlog("Đã thấy lại cửa sổ SDH — tiếp tục giám sát")
             self._trigger_recovery_event(
                 "Phần mềm SDH / ROI Vision",
                 "[Vision] Đã thấy lại cửa sổ SDH; tiếp tục giám sát",
@@ -1167,6 +1264,7 @@ class VisionMonitor:
 
         except Exception as e:
             _log(f"[Vision/Simple] Lỗi phân tích Numpy: {e}")
+            self._vlog(f"LỖI phân tích Simple: {e}")
             return None
 
     def _analyze_opencv(self, screenshot):
@@ -1180,17 +1278,14 @@ class VisionMonitor:
             img_bgr = cv2.cvtColor(img_np, cv2.COLOR_BGRA2BGR)
             hsv     = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
 
-            # Lọc màu đỏ & hồng — dải HSV mở rộng (bao gồm pink và dark red)
-            # Dải 1: đỏ -> cam nhạt/hồng đậm (H: 0-15)
-            # Hạ S và V xuống 50 để bắt được đỏ sậm (Dark Red) và đỏ nhạt (Pink)
-            # Lọc màu đỏ & hồng — dải HSV tập trung vào đỏ tươi/bão hòa cao
-            # Tăng S_min và V_min lên 100 để loại bỏ nhiễu từ các vùng đỏ nhạt hoặc tối
-            # Ha S_min/V_min xuong 80 de bat duoc ca duong do MANH (1-2px):
-            # pixel vien cua duong manh thuong nhat/toi hon tam duong.
-            lower_red_1 = np.array([0,   80, 80])
-            upper_red_1 = np.array([12,  255, 255])
-            lower_red_2 = np.array([160, 80, 80])
-            upper_red_2 = np.array([180, 255, 255])
+            # Chỉ nhận ĐỎ TƯƠI của tuyến đứt. Tỉnh tô đỏ sẫm/mận trên bản đồ
+            # (V 110-160) và các pixel viền trộn xanh-với-đỏ-sẫm của một tuyến
+            # XANH chạy qua vùng đó đều có V thấp: mask cũ (V >= 80) nhận chúng
+            # thành "đường đỏ" nên báo động giả. Xem _RED_MIN_VALUE ở đầu file.
+            lower_red_1 = np.array([_RED_HUE_LOW[0],  _RED_MIN_SAT, _RED_MIN_VALUE])
+            upper_red_1 = np.array([_RED_HUE_LOW[1],  255, 255])
+            lower_red_2 = np.array([_RED_HUE_HIGH[0], _RED_MIN_SAT, _RED_MIN_VALUE])
+            upper_red_2 = np.array([_RED_HUE_HIGH[1], 255, 255])
 
             mask1 = cv2.inRange(hsv, lower_red_1, upper_red_1)
             mask2 = cv2.inRange(hsv, lower_red_2, upper_red_2)
@@ -1253,6 +1348,7 @@ class VisionMonitor:
 
             if detected:
                 _log(f"[Vision/OpenCV] Phát hiện {len(detected)} tuyến đỏ: {kept_segments}")
+                self._vlog(f"Thấy {len(detected)} tuyến đỏ trong ảnh: {kept_segments}")
             # Giữ khung hình này lại; ảnh debug chỉ được ghi ra đĩa khi có báo động
             # MỚI (xem _save_incident_image), không ghi mỗi lượt quét.
             self._pending_debug = (img_bgr, kept_segments)
@@ -1261,24 +1357,111 @@ class VisionMonitor:
 
         except Exception as e:
             _log(f"[Vision/OpenCV] Lỗi phân tích: {e}")
+            self._vlog(f"LỖI phân tích OpenCV: {e}")
             return None
 
     def _save_incident_image(self):
-        """Ghi một ảnh ROI có đánh dấu các tuyến đỏ, gọi khi vừa có báo động mới."""
+        """Ghi ảnh ROI lúc vừa có báo động mới: bản có đánh dấu và bản RAW.
+
+        Bản đánh dấu (incident_<t>.png) vẽ đè lên chính tuyến nên không đọc lại
+        được màu tuyến; bản RAW (incident_<t>_raw.png) giữ nguyên ảnh gốc.
+        """
         pending = getattr(self, "_pending_debug", None)
         if not pending or not _CV2_AVAILABLE:
             return
         try:
             img_bgr, segments = pending
+            stamp = int(time.time())
             debug_img = img_bgr.copy()
             for (x1, y1, x2, y2) in segments:
                 cv2.line(debug_img, (x1, y1), (x2, y2), (255, 255, 0), 2)
                 cv2.circle(debug_img, (x1, y1), 6, (255, 255, 0), 2)
                 cv2.circle(debug_img, (x2, y2), 6, (255, 255, 0), 2)
-            path = os.path.join(self._log_dir, f"incident_{int(time.time())}.png")
-            cv2.imwrite(path, debug_img)
+            cv2.imwrite(os.path.join(self._log_dir, f"incident_{stamp}.png"), debug_img)
+            cv2.imwrite(os.path.join(self._log_dir, f"incident_{stamp}_raw.png"), img_bgr)
         except Exception as e:
             _log(f"[Vision] Không lưu được ảnh sự cố: {e}")
+
+    def _save_recovery_image(self):
+        """Ghi ảnh ROI KHÔNG đánh dấu lúc tuyến phục hồi (recovery_<t>_raw.png)."""
+        pending = getattr(self, "_pending_debug", None)
+        if not pending or not _CV2_AVAILABLE:
+            return
+        try:
+            img_bgr = pending[0]
+            cv2.imwrite(os.path.join(self._log_dir, f"recovery_{int(time.time())}_raw.png"), img_bgr)
+        except Exception as e:
+            _log(f"[Vision] Không lưu được ảnh phục hồi: {e}")
+
+    @staticmethod
+    def _colour_masks(frame):
+        """(mask đỏ tươi, mask xanh lá) của một khung hình mss; None khi không đọc được."""
+        if frame is None or not (_CV2_AVAILABLE and _NP_AVAILABLE):
+            return None
+        try:
+            img_np = np.array(frame)
+            if img_np.ndim != 3 or img_np.shape[2] < 3:
+                return None
+            img_bgr = (cv2.cvtColor(img_np, cv2.COLOR_BGRA2BGR)
+                       if img_np.shape[2] == 4 else img_np[:, :, :3])
+            hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+            red = cv2.bitwise_or(
+                cv2.inRange(hsv, np.array([_RED_HUE_LOW[0], _RED_MIN_SAT, _RED_MIN_VALUE]),
+                            np.array([_RED_HUE_LOW[1], 255, 255])),
+                cv2.inRange(hsv, np.array([_RED_HUE_HIGH[0], _RED_MIN_SAT, _RED_MIN_VALUE]),
+                            np.array([_RED_HUE_HIGH[1], 255, 255])),
+            )
+            green = cv2.inRange(hsv, np.array([_GREEN_HUE[0], _GREEN_MIN_SAT, _GREEN_MIN_VAL]),
+                                np.array([_GREEN_HUE[1], 255, 255]))
+            return red, green
+        except Exception as e:
+            _log(f"[Vision] Không đọc được màu khung hình: {e}")
+            return None
+
+    @staticmethod
+    def _line_colour(masks, seg):
+        """Đọc màu của một tuyến trong ảnh: ("red"|"green"|"unreadable", mô tả).
+
+        Bỏ ~15px ở mỗi đầu (chỗ biểu tượng node), lấy mẫu dọc phần còn lại, mỗi vị
+        trí soi cả dải ±3px ngang tuyến. Trả (None, "") khi không có khung hình
+        hoặc tuyến quá ngắn để lấy mẫu (khi đó dùng lại luật cũ).
+        """
+        if not masks:
+            return None, ""
+        red_mask, green_mask = masks
+        x1, y1, x2, y2 = seg
+        length = _seg_length(seg)
+        if length < 1:
+            return None, ""
+        skip = min(float(_READ_END_SKIP_PX), length * 0.2)
+        usable = length - 2 * skip
+        if usable < 2:
+            return None, ""
+        count = max(2, int(usable))
+        positions = np.linspace(skip, length - skip, count)
+        ux, uy = (x2 - x1) / length, (y2 - y1) / length
+        nx, ny = -uy, ux
+        xs = x1 + ux * positions
+        ys = y1 + uy * positions
+        height, width = red_mask.shape[:2]
+        red_hit = np.zeros(count, dtype=bool)
+        green_hit = np.zeros(count, dtype=bool)
+        for offset in range(-_READ_CROSS_BAND_PX, _READ_CROSS_BAND_PX + 1):
+            xi = np.clip(np.round(xs + nx * offset).astype(int), 0, width - 1)
+            yi = np.clip(np.round(ys + ny * offset).astype(int), 0, height - 1)
+            red_hit |= red_mask[yi, xi] > 0
+            green_hit |= green_mask[yi, xi] > 0
+        red_fraction, green_fraction = float(red_hit.mean()), float(green_hit.mean())
+        detail = f"đỏ {red_fraction:.2f} / xanh {green_fraction:.2f}"
+        if red_fraction >= _READ_MIN_FRACTION:
+            return "red", detail
+        if green_fraction >= _READ_MIN_FRACTION:
+            return "green", detail
+        return "unreadable", detail
+
+    @staticmethod
+    def _line_read_vi(state: str) -> str:
+        return {"red": "CÒN ĐỎ", "green": "ĐÃ XANH", "unreadable": "KHÔNG ĐỌC ĐƯỢC"}.get(state, state)
 
     @staticmethod
     def _line_coverage(raw_mask, seg, half_width: int = 4) -> float:
@@ -1418,26 +1601,37 @@ class VisionMonitor:
         with self._state_lock:
             return [dict(line) for line in self._lines]
 
-    def _process_detection(self, clusters: list):
+    def _process_detection(self, clusters: list, frame=None):
         """
         Theo dõi từng tuyến đỏ và quyết định báo động.
 
         Nguyên tắc: mỗi tuyến đứt chỉ báo MỘT lần rồi bị cô lập (im lặng) suốt
-        thời gian nó còn đứt, dù bao lâu và dù đã xác nhận hay chưa. Chỉ khi
-        tuyến đó đã phục hồi (vắng đủ _CLUSTER_MISS_LIMIT lượt quét liên tiếp)
-        rồi đứt lại, hoặc một tuyến KHÁC đứt, mới có báo động mới.
+        thời gian nó còn đứt. Tuyến bị cô lập chỉ được gỡ khi ĐỌC ĐƯỢC nó đã
+        XANH trở lại đủ _CLUSTER_MISS_LIMIT lượt liên tiếp: không thấy đỏ trong
+        ảnh KHÔNG còn nghĩa là đã phục hồi, vì Hough có thể bỏ sót tuyến hoặc
+        cửa sổ bị che. `frame` là đúng khung hình đã phân tích (chế độ OpenCV);
+        không có khung hình (chế độ Simple / frame=None) thì giữ luật cũ: vắng
+        đủ _CLUSTER_MISS_LIMIT lượt quét là phục hồi.
         """
         detections = [self._as_segment(c) for c in (clusters or [])]
         newly_alarmed = 0
         active_seen = False
+        recovered = 0             # số tuyến gỡ cô lập vì XÁC NHẬN đã phục hồi
+        dropped_unreadable = 0    # số tuyến bỏ theo dõi vì mãi không đọc được màu
+        masks = self._colour_masks(frame)
+        adopt_window = (self._adopting_restart
+                        and self._scans_since_start <= self.confirm_scans + _RESTART_ADOPT_EXTRA_SCANS)
 
         with self._state_lock:
+            self._scans_since_start += 1
             seen_ids = set()
             for det in detections:
                 line = self._match_line(det)
                 if line is None:
-                    line = {"seg": det, "seen": 0, "missing": 0, "alarmed": False}
+                    line = {"seg": det, "seen": 0, "missing": 0, "alarmed": False,
+                            "green_scans": 0, "unreadable_since": None, "last_read": None}
                     self._lines.append(line)
+                    self._vlog(f"Tuyến ứng viên tại {det} — cần {self.confirm_scans} lượt xác nhận")
                 elif _seg_length(line["seg"]) >= 5 and _seg_length(det) >= 5:
                     # Cùng tuyến: nới phạm vi đã biết nếu lần này thấy dài hơn.
                     line["seg"] = _merge_segments(line["seg"], det)
@@ -1448,22 +1642,77 @@ class VisionMonitor:
                 if id(line) in seen_ids:
                     line["seen"] += 1
                     line["missing"] = 0
+                    line["green_scans"] = 0
+                    line["unreadable_since"] = None
+                    line["last_read"] = "seen"
                     if not line["alarmed"] and line["seen"] >= self.confirm_scans:
                         line["alarmed"] = True
-                        newly_alarmed += 1
-                        _log(f"[Vision] ⚠️  Tuyến MỚI đứt tại {line['seg']} — báo động một lần rồi cô lập.")
+                        if adopt_window:
+                            # Khởi động lại khi tuyến còn đứt: nhận lại, không báo lại.
+                            _log(f"[Vision] Nhận lại tuyến đang cô lập sau khi khởi động lại: {line['seg']}")
+                            self._vlog(f"{line['seg']}: nhận lại tuyến đang cô lập sau khi khởi động lại "
+                                       f"(lượt {line['seen']} sau khi khởi động lại) — KHÔNG báo động lại, "
+                                       f"không lưu ảnh sự cố")
+                        else:
+                            newly_alarmed += 1
+                            _log(f"[Vision] ⚠️  Tuyến MỚI đứt tại {line['seg']} — báo động một lần rồi cô lập.")
+                            self._vlog(f"BÁO ĐỘNG: tuyến đứt tại {line['seg']} (xác nhận {line['seen']} lượt)")
                     if line["alarmed"]:
                         active_seen = True
                     survivors.append(line)
                     continue
 
+                # Không thấy tuyến trong ảnh lượt này.
                 line["missing"] += 1
                 if not line["alarmed"]:
                     continue    # ứng viên chưa đủ lượt xác nhận mà đã mất: bỏ, không báo
-                if line["missing"] < _CLUSTER_MISS_LIMIT:
-                    survivors.append(line)   # mất dấu tạm thời: vẫn coi là đang đứt
+
+                state, detail = self._line_colour(masks, line["seg"])
+                if state is None:
+                    # Không có khung hình để đọc màu: giữ luật cũ.
+                    if line["missing"] < _CLUSTER_MISS_LIMIT:
+                        survivors.append(line)
+                    else:
+                        self._vlog(f"Gỡ cô lập tuyến {line['seg']}: vắng {line['missing']} lượt "
+                                   f"(không có khung hình để đọc màu — luật cũ)")
+                        recovered += 1
+                    continue
+
+                if line["last_read"] != state:
+                    line["last_read"] = state
+                    self._vlog(f"Tuyến cô lập {line['seg']} không thấy trong ảnh — đọc được: "
+                               f"{self._line_read_vi(state)} ({detail})")
+
+                if state == "green":
+                    line["green_scans"] += 1
+                    line["unreadable_since"] = None
+                    if line["green_scans"] >= _CLUSTER_MISS_LIMIT:
+                        _log(f"[Vision] OK: tuyến tại {line['seg']} đã đọc được XANH trở lại — gỡ cô lập.")
+                        self._vlog(f"PHỤC HỒI: tuyến {line['seg']} đọc được ĐÃ XANH "
+                                   f"{line['green_scans']} lượt liên tiếp ({detail})")
+                        recovered += 1
+                    else:
+                        survivors.append(line)
+                elif state == "red":
+                    # Vẫn đỏ dù Hough không thấy: tuyến vẫn đứt, không phải phục hồi.
+                    line["green_scans"] = 0
+                    line["unreadable_since"] = None
+                    survivors.append(line)
                 else:
-                    _log(f"[Vision] OK: tuyến tại {line['seg']} đã phục hồi — gỡ cô lập.")
+                    # Che khuất / nội dung khác / ảnh trắng: giữ cô lập, không báo gì.
+                    line["green_scans"] = 0
+                    if line["unreadable_since"] is None:
+                        line["unreadable_since"] = time.time()
+                    waited = time.time() - line["unreadable_since"]
+                    if waited >= _UNREADABLE_DROP_SECONDS:
+                        _log(f"[Vision] Bỏ theo dõi tuyến tại {line['seg']}: không đọc được màu suốt "
+                             f"{int(waited // 60)} phút — KHÔNG báo phục hồi.")
+                        self._vlog(f"BỎ THEO DÕI: tuyến {line['seg']} không đọc được màu suốt "
+                                   f"{int(waited // 60)} phút ({detail}) — không phát event phục hồi")
+                        dropped_unreadable += 1
+                    else:
+                        survivors.append(line)
+
             self._lines = survivors
             active = sum(1 for line in self._lines if line["alarmed"])
 
@@ -1474,13 +1723,42 @@ class VisionMonitor:
             self._is_currently_down = True
             self._save_incident_image()
             self._trigger_down_event(active)
-        elif active == 0 and self._is_currently_down and self._clear_count >= _CLUSTER_MISS_LIMIT:
-            self._is_currently_down = False
-            _log("[Vision] OK: SDH line recovered. Alert cleared.")
-            self._trigger_recovery_event(
-                "Tuyến Truyền Dẫn (SDH)",
-                "[Vision] Tuyến SDH đã trở lại bình thường",
-            )
+        elif active == 0 and self._is_currently_down:
+            if recovered and not dropped_unreadable:
+                self._is_currently_down = False
+                _log("[Vision] OK: SDH line recovered. Alert cleared.")
+                self._vlog("KẾT THÚC SỰ CỐ: tuyến cuối cùng đã đọc được XANH trở lại — phát event phục hồi")
+                self._save_recovery_image()
+                self._trigger_recovery_event(
+                    "Tuyến Truyền Dẫn (SDH)",
+                    "[Vision] Tuyến SDH đã trở lại bình thường",
+                )
+            elif dropped_unreadable:
+                # Không hề thấy tuyến phục hồi: im lặng, không phát event phục hồi.
+                self._is_currently_down = False
+                _log("[Vision] Hết tuyến cô lập nhưng KHÔNG xác nhận phục hồi (không đọc được màu) — im lặng.")
+                self._vlog("KẾT THÚC SỰ CỐ (im lặng): tuyến cuối cùng bị bỏ theo dõi vì không đọc "
+                           "được màu — không phát event phục hồi")
+            elif masks is not None:
+                # Có khung hình mà không còn tuyến nào để đọc màu: chỉ xảy ra sau khi
+                # khởi động lại / chọn lại ROI mà không nhận lại được tuyến nào. Không
+                # biết nó đã xanh chưa ⇒ hết thời gian nhận lại thì kết thúc IM LẶNG,
+                # tuyệt đối không suy ra "phục hồi" từ việc vắng mặt.
+                if not adopt_window:
+                    self._is_currently_down = False
+                    self._vlog("KẾT THÚC SỰ CỐ (im lặng): khởi động lại xong không nhận lại được "
+                               "tuyến nào — không phát event phục hồi")
+            elif self._clear_count >= _CLUSTER_MISS_LIMIT:
+                # Không có khung hình để đọc màu (chế độ Simple / frame=None): luật cũ.
+                self._is_currently_down = False
+                _log("[Vision] OK: SDH line recovered. Alert cleared.")
+                self._vlog("KẾT THÚC SỰ CỐ: vắng mặt đủ lượt (không có khung hình để đọc màu — "
+                           "luật cũ của chế độ Simple)")
+                self._save_recovery_image()
+                self._trigger_recovery_event(
+                    "Tuyến Truyền Dẫn (SDH)",
+                    "[Vision] Tuyến SDH đã trở lại bình thường",
+                )
 
     def _trigger_down_event(self, line_count: int = 1):
         """Phát sinh event SDH Down và gọi callback."""

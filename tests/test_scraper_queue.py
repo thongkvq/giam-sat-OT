@@ -1,6 +1,11 @@
+import tempfile
 import unittest
 
+from scraper import solarwinds_scraper as sw
 from scraper.solarwinds_scraper import SessionExpiredError, SolarWindsScraper
+
+# Không để test ghi vào logs/scraper_session.log thật của dự án.
+sw.BASE_PATH = tempfile.mkdtemp(prefix="scraper_queue_test_")
 
 
 def make_event(index: int) -> dict:
@@ -33,7 +38,7 @@ class FakeLoginPage:
 
 
 class FakeReloadPage:
-    """Trang giả cho _poll_once: reload được và đếm số lần reload."""
+    """Trang giả cho _poll_once: vẫn sống, không phải trang login."""
 
     url = EVENTS_URL
 
@@ -43,6 +48,9 @@ class FakeReloadPage:
     def reload(self, **kwargs):
         self.reloads += 1
         return None
+
+    def evaluate(self, script):
+        return []
 
 
 class ScrapeErrorTests(unittest.TestCase):
@@ -69,20 +77,17 @@ class ScrapeErrorTests(unittest.TestCase):
         scraper._scrape_events = always_fail
         return scraper
 
-    def test_poll_once_retries_then_raises_and_reports_error(self):
-        scraper = self._make_poll_scraper(lambda: RuntimeError("browser closed"))
+    def test_poll_once_keeps_session_on_transient_failures(self):
+        """Lỗi tạm thời: đếm, báo status đang thử lại, KHÔNG ném ra ngoài (không đóng trình duyệt)."""
+        scraper = self._make_poll_scraper(lambda: TimeoutError("Timeout 30000ms exceeded"))
         page = FakeReloadPage()
 
-        scraper._poll_once(page, EVENTS_URL)
-        scraper._poll_once(page, EVENTS_URL)
-        self.assertEqual(scraper._poll_failures, 2)
-        self.assertEqual(page.reloads, 2)
-        self.assertIn("🔴", scraper.get_status())
+        for expected in (1, 2, 3):
+            self.assertEqual(scraper._poll_once(page, EVENTS_URL), [])
+            self.assertEqual(scraper._poll_failures, expected)
 
-        with self.assertRaises(RuntimeError):
-            scraper._poll_once(page, EVENTS_URL)
-        self.assertEqual(scraper._poll_failures, 3)
         self.assertIn("🔴", scraper.get_status())
+        self.assertIn("thử lại", scraper.get_status())
 
     def test_poll_once_raises_immediately_on_session_expired(self):
         scraper = self._make_poll_scraper(
@@ -92,7 +97,7 @@ class ScrapeErrorTests(unittest.TestCase):
 
         with self.assertRaises(SessionExpiredError):
             scraper._poll_once(page, EVENTS_URL)
-        self.assertEqual(scraper._poll_failures, 1)
+        self.assertEqual(scraper._poll_failures, 0)
         self.assertEqual(page.reloads, 0)
 
     def test_poll_once_recovers_status_after_a_failure(self):
@@ -105,6 +110,7 @@ class ScrapeErrorTests(unittest.TestCase):
         scraper._scrape_events = lambda page, events_url: []
         scraper._poll_once(page, EVENTS_URL)
         self.assertEqual(scraper._poll_failures, 0)
+        self.assertIsNone(scraper._first_failure_at)
         self.assertIn("🟢", scraper.get_status())
 
 
@@ -200,12 +206,13 @@ class OrderOldestFirstTests(unittest.TestCase):
 
 
 class HealthTests(unittest.TestCase):
-    def test_get_health_has_three_keys(self):
+    def test_get_health_has_expected_keys(self):
         health = SolarWindsScraper().get_health()
 
         self.assertEqual(
             set(health.keys()),
-            {"last_ok", "rows", "consecutive_failures"},
+            {"last_ok", "rows", "consecutive_failures",
+             "state", "state_since", "reason", "session_expired"},
         )
 
 

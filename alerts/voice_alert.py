@@ -42,10 +42,12 @@ _PHRASES = (
     ("SDH_DOWN",          "S D H down",            "S D H down"),
     ("SDH_STUCK",         "S D H screen frozen",   "S D H screen frozen"),
     ("INTERFACE_DOWN",    "Interface down",        "{n} interfaces down"),
+    ("MONITOR_LOST",      "Monitoring lost",       "Monitoring lost"),
     (VOICE_NODE_UP,       "Node up",               "{n} nodes up"),
     (VOICE_INTERFACE_UP,  "Interface up",          "{n} interfaces up"),
     (VOICE_SDH_UP,        "S D H up",              "S D H up"),
     (VOICE_SDH_SCREEN_UP, "S D H screen restored", "S D H screen restored"),
+    ("MONITOR_UP",        "Monitoring restored",   "Monitoring restored"),
 )
 
 _SVSF_ASYNC = 1             # SpVoice.Speak: trả về ngay, đọc ở nền
@@ -56,9 +58,9 @@ def build_announcement(counts: Dict[str, int]) -> str:
     """
     Dựng MỘT câu thông báo từ {loại: số_lượng}.
 
-    Thứ tự: NODE_DOWN → SDH_DOWN → SDH_STUCK → INTERFACE_DOWN → NODE_UP →
-    INTERFACE_UP → SDH_UP → SDH_SCREEN_UP. Bỏ loại có số lượng 0 / không có.
-    Nối bằng ". " và kết thúc bằng ".". Không có gì thì trả "".
+    Thứ tự: NODE_DOWN → SDH_DOWN → SDH_STUCK → INTERFACE_DOWN → MONITOR_LOST →
+    NODE_UP → INTERFACE_UP → SDH_UP → SDH_SCREEN_UP → MONITOR_UP. Bỏ loại có số
+    lượng 0 / không có. Nối bằng ". " và kết thúc bằng ".". Không có gì thì trả "".
     """
     if not counts:
         return ""

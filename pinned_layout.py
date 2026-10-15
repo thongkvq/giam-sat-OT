@@ -181,6 +181,8 @@ def short_time(time_str):
 def short_label(types):
     """Nhãn ngắn cho chế độ 2 cột (theo đúng thứ tự ưu tiên)."""
     types = types or ()
+    if "MONITOR_LOST" in types:
+        return "MẤT GIÁM SÁT"
     if "SDH_STUCK" in types:
         return "SDH TREO"
     if "SDH_DOWN" in types:
@@ -190,6 +192,21 @@ def short_label(types):
     if "INTERFACE_DOWN" in types:
         return "CỔNG"
     return "SỰ CỐ"
+
+
+def recovery_label(types):
+    """Nhãn lúc mục ghim ĐÃ PHỤC HỒI, riêng cho SDH: "SDH UP" (tuyến) /
+    "SDH SCREEN UP" (màn hình ROI) và cho cảnh báo mất giám sát: "GIÁM SÁT LẠI";
+    None khi không phải hai loại đó — giao diện dùng chữ chung ("ĐÃ UP" /
+    "ĐÃ PHỤC HỒI") như trước."""
+    types = types or ()
+    if "MONITOR_LOST" in types:
+        return "GIÁM SÁT LẠI"
+    if "SDH_STUCK" in types:
+        return "SDH SCREEN UP"
+    if "SDH_DOWN" in types:
+        return "SDH UP"
+    return None
 
 
 def thumbnail_size(container_w, container_h, aspect=500 / 310):

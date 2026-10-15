@@ -8,6 +8,7 @@ Split-View: SolarWinds Event Log (trái) + Vision SDH Live Thumbnail (phải).
 import customtkinter as ctk
 import os
 import sys
+import time
 import tkinter as tk
 import queue
 import threading
@@ -21,8 +22,20 @@ import pinned_layout
 
 # Imports local SCADA modules
 from scraper.solarwinds_scraper import SolarWindsScraper
-from filters.event_filter import EventFilter, TYPE_NODE, TYPE_INTERFACE, TYPE_UP
-from alerts.audio_alert import AudioAlert
+from filters.event_filter import (
+    EventFilter,
+    TYPE_INTERFACE,
+    TYPE_MONITOR_LOST,
+    TYPE_MONITOR_UP,
+    TYPE_NODE,
+    TYPE_SDH_DOWN,
+    TYPE_SDH_SCREEN_UP,
+    TYPE_SDH_STUCK,
+    TYPE_SDH_UP,
+    TYPE_UP,
+)
+from filters.incident_tracker import IncidentTracker
+from alerts.audio_alert import AudioAlert, _DEFAULT_VOICE_VOLUME
 from storage.incident_logger import IncidentLogger
 from scraper.vision_monitor import (
     VisionMonitor,
@@ -40,9 +53,6 @@ try:
 except ImportError:
     pass
 
-TYPE_SDH_DOWN = "SDH_DOWN"
-TYPE_SDH_STUCK = "SDH_STUCK"
-
 # Chiều cao khung xem trước (px): thu gọn cụm CÀI ĐẶT thì cao, mở ra thì nhường chỗ.
 # Giá trị mặc định khi mở ứng dụng (người trực chỉnh lại được trong menu cài đặt).
 _DEFAULT_SW_URL = "https://172.31.1.14"
@@ -57,7 +67,8 @@ _ALERT_AUDIO_TYPES = (
     (TYPE_INTERFACE, "INTERFACE DOWN"),
     (TYPE_SDH_DOWN, "SDH ĐỨT TUYẾN"),
     (TYPE_SDH_STUCK, "SDH TREO ROI"),
-    (TYPE_UP, "PHỤC HỒI / NODE UP"),
+    (TYPE_MONITOR_LOST, "MẤT GIÁM SÁT"),
+    (TYPE_UP, "PHỤC HỒI / UP (TRẠM · CỔNG · SDH)"),
 )
 
 _SETTINGS_TAB_TITLES = {
@@ -94,6 +105,141 @@ _MAX_DISPLAY_ROWS = 100
 _CRITICAL_EVENT_TYPES = (TYPE_NODE, TYPE_SDH_DOWN, TYPE_SDH_STUCK)
 _PINNED_EVENT_TYPES = _CRITICAL_EVENT_TYPES + (TYPE_INTERFACE,)
 
+# ── LOẠT dòng láng giềng = NODE DOWN ─────────────────────────────────────────
+# Khi một node rớt, mạng chuyển kênh tín hiệu và SolarWinds sinh ra CẢ MỘT LOẠT
+# dòng "The neighbor  on Node <trạm> went down." (mỗi dòng một trạm). Theo người
+# vận hành, từ _NEIGHBOR_BURST_COUNT dòng trở lên trong _NEIGHBOR_BURST_WINDOW_SECONDS
+# giây là MỘT LOẠT ⇒ MỘT cảnh báo NODE_DOWN cho cả loạt (còi hú một lần). Một dòng
+# lẻ loi vẫn là sự cố mức CỔNG (3 tiếng cảnh báo, dòng "NEIGHBOR x1") như trước.
+_NEIGHBOR_BURST_COUNT = 2
+_NEIGHBOR_BURST_WINDOW_SECONDS = 120
+
+# ── MẤT GIÁM SÁT SOLARWINDS ─────────────────────────────────────────────────
+# Phiên SolarWinds hết hạn (máy trực đăng nhập thủ công), mất mạng hoặc cửa sổ
+# trình duyệt bị đóng thì app KHÔNG còn theo dõi được gì nữa; trước đây chỉ dòng
+# chữ trạng thái đổi và mọi sự cố sau đó im lặng. Theo yêu cầu của NGƯỜI VẬN HÀNH,
+# mất giám sát phải ĐƯA MỘT EVENT lên nhật ký và KÊU TIẾNG CẢNH BÁO.
+#
+# Bộ canh đọc `SolarWindsScraper.get_health()` trên luồng Tk (`self.after`, nhịp
+# `_MONITOR_WATCH_INTERVAL_MS`). Thiếu khoá `"state"` (scraper bản cũ / đối tượng
+# giả) ⇒ coi như KHÔNG BIẾT: không báo gì, cũng không đóng đợt mất đang mở.
+_MONITOR_NODE_NAME = "Giám sát SolarWinds"
+_MONITOR_LOST_GRACE_SECONDS = 60        # state khác "connected" liên tục bao lâu thì báo
+_MONITOR_LOST_NO_ROWS_SECONDS = 600     # "no_rows" phải kéo dài bao lâu (trang Events rỗng)
+_MONITOR_LOST_REPEAT_SECONDS = 120      # còn mất thì nhắc lại tiếng mỗi bao lâu
+_MONITOR_WATCH_INTERVAL_MS = 5000       # nhịp của vòng canh trên luồng Tk
+_MONITOR_STALE_MIN_SECONDS = 120        # điều kiện an toàn: last_ok cũ hơn mức này...
+_MONITOR_STALE_POLL_FACTOR = 6          # ...hoặc cũ hơn 6 lần chu kỳ quét ⇒ vòng quét treo
+
+# Lý do dễ đọc theo `state` của scraper (câu người trực đọc trên nhật ký).
+_MONITOR_LOST_REASONS = {
+    "waiting_login": "chờ đăng nhập",
+    "retrying": "lỗi kết nối, đang thử lại",
+    "no_rows": "không đọc được hàng nào từ trang Events",
+    "starting": "đang khởi động lại kết nối",
+    "stopped": "đã dừng kết nối SolarWinds",
+}
+_MONITOR_LOST_FALLBACK_REASON = "mất kết nối SolarWinds"
+_MONITOR_LOST_EXPIRED_REASON = "phiên hết hạn, chờ đăng nhập lại"
+_MONITOR_LOST_STALE_REASON = "vòng quét không phản hồi"
+
+
+def monitor_stale_limit(poll_interval=None) -> float:
+    """`last_ok` cũ hơn mức này (giây) là dấu hiệu VÒNG QUÉT TREO: max(120, 6 × chu kỳ)."""
+    try:
+        poll = float(poll_interval)
+    except (TypeError, ValueError):
+        poll = 0.0
+    return max(float(_MONITOR_STALE_MIN_SECONDS), _MONITOR_STALE_POLL_FACTOR * max(0.0, poll))
+
+
+def monitor_health_state(health) -> str:
+    """`state` đã chuẩn hoá; "" nghĩa là KHÔNG BIẾT (thiếu khoá `state`)."""
+    if not isinstance(health, dict) or "state" not in health:
+        return ""
+    return str(health.get("state") or "").strip().lower()
+
+
+def monitor_lost_reason(health) -> str:
+    """Lý do dễ đọc của việc mất giám sát theo `health` (kèm `reason` của scraper nếu có)."""
+    state = monitor_health_state(health)
+    if not state:
+        return ""
+    if state == "connected":
+        reason = _MONITOR_LOST_STALE_REASON
+    elif bool(health.get("session_expired")):
+        reason = _MONITOR_LOST_EXPIRED_REASON
+    else:
+        reason = _MONITOR_LOST_REASONS.get(state, _MONITOR_LOST_FALLBACK_REASON)
+    extra = str(health.get("reason") or "").strip()
+    if extra and extra.casefold() not in reason.casefold():
+        return f"{reason} ({extra})"
+    return reason
+
+
+def evaluate_monitor_health(health, now, bad_since=None, poll_interval=None) -> dict:
+    """Quyết định THUẦN (không Tk, đồng hồ tiêm được) cho một lần đọc `health`.
+
+    Trả dict:
+      * `known`      — False khi health thiếu khoá `"state"` (không biết ⇒ không báo);
+      * `lost`       — True khi ĐÃ đủ thời gian coi là mất giám sát;
+      * `bad_since`  — mốc (giây) bắt đầu chuỗi trạng thái XẤU đang diễn ra, None khi
+                       đang "connected" bình thường. Nhiều trạng thái xấu nối nhau
+                       thì mốc này KHÔNG đổi (tính từ lúc rời "connected");
+      * `since`      — mốc bắt đầu ĐỢT mất giám sát (để đếm số phút lúc phục hồi);
+      * `reason`     — lý do dễ đọc.
+
+    Ngưỡng: `state` khác "connected" liên tục ≥ 60 giây, riêng "no_rows" ≥ 600 giây.
+    Điều kiện an toàn: `state == "connected"` nhưng `last_ok` cũ hơn max(120, 6 × poll)
+    ⇒ vòng quét bị treo, cũng là mất giám sát.
+    """
+    state = monitor_health_state(health)
+    if not state:
+        return {"known": False, "lost": False, "bad_since": bad_since,
+                "since": None, "reason": ""}
+
+    if state == "connected":
+        last_ok = health.get("last_ok")
+        limit = monitor_stale_limit(poll_interval)
+        if isinstance(last_ok, (int, float)) and not isinstance(last_ok, bool):
+            stale_for = float(now) - float(last_ok) - limit
+        else:
+            stale_for = -1.0                     # không biết mốc quét ⇒ không kết luận
+        if stale_for <= 0:
+            return {"known": True, "lost": False, "bad_since": None,
+                    "since": None, "reason": ""}
+        stale_since = float(now) - stale_for
+        since = stale_since if bad_since is None else min(float(bad_since), stale_since)
+        return {"known": True, "lost": True, "bad_since": bad_since,
+                "since": since, "reason": monitor_lost_reason(health)}
+
+    if bad_since is None:
+        state_since = health.get("state_since")
+        if isinstance(state_since, (int, float)) and not isinstance(state_since, bool):
+            bad_since = float(state_since)
+        else:
+            bad_since = float(now)
+
+    limit = (_MONITOR_LOST_NO_ROWS_SECONDS if state == "no_rows"
+             else _MONITOR_LOST_GRACE_SECONDS)
+    if (float(now) - float(bad_since)) >= limit:
+        return {"known": True, "lost": True, "bad_since": bad_since,
+                "since": float(bad_since), "reason": monitor_lost_reason(health)}
+    return {"known": True, "lost": False, "bad_since": bad_since,
+            "since": None, "reason": ""}
+
+
+# Nhãn cột LOẠI cho event PHỤC HỒI, theo đúng thứ tự ưu tiên của bộ phát âm thanh.
+# SDH khôi phục KHÔNG bao giờ hiện "NODE UP": tuyến là "SDH UP", màn hình ROI là
+# "SDH SCREEN UP".
+_RECOVERY_LABELS = {
+    TYPE_UP: "NODE UP",
+    "INTERFACE_UP": "INTF UP",
+    TYPE_SDH_UP: "SDH UP",
+    TYPE_SDH_SCREEN_UP: "SDH SCREEN UP",
+    TYPE_MONITOR_UP: "GIÁM SÁT LẠI",
+}
+
 # Filter modes
 _FILTER_ALL  = "all"
 _FILTER_DOWN = "down"
@@ -101,6 +247,61 @@ _FILTER_UP   = "up"
 
 # Right pane fixed width
 _RIGHT_PANE_W = 400
+
+
+def _pinned_incident_style(entry):
+    """Trả về (biểu tượng, nhãn, màu) nhận diện của một sự cố đang pin."""
+    event_types = entry.get("types", set())
+    if TYPE_MONITOR_LOST in event_types:
+        return "🛰", "MẤT GIÁM SÁT", "#0ea5e9"
+    if TYPE_SDH_STUCK in event_types:
+        return "🧊", "SDH TREO ROI", "#7C3AED"
+    if TYPE_SDH_DOWN in event_types:
+        return "📡", "SDH ĐỨT TUYẾN", "#A855F7"
+    if TYPE_INTERFACE in event_types:
+        return "🔌", "INTERFACE DOWN", Style.COLOR_WARNING
+    return "●", "NODE DOWN", Style.COLOR_DANGER
+
+
+def _log_type_label(event, target_type: str = "") -> str:
+    """Nhãn cột LOẠI của nhật ký cho một event (nguồn duy nhất cho dòng sự kiện)."""
+    etype = event.get("event_type", "")
+    if event.get("is_neighbor_group"):
+        return f"NEIGHBOR x{event.get('neighbor_count', 1)}"
+    if etype == TYPE_NODE:
+        return "NODE DOWN"
+    if etype == TYPE_INTERFACE:
+        return "INTF DOWN"
+    if etype == TYPE_MONITOR_LOST:
+        return "MẤT GIÁM SÁT"
+    if etype == TYPE_SDH_STUCK:
+        return "SDH TREO"
+    if EventFilter.is_recovery_type(etype):
+        kind = EventFilter.recovery_kind(event)
+        return _RECOVERY_LABELS.get(kind, _RECOVERY_LABELS[TYPE_UP])
+    return etype.upper()
+
+
+def _pinned_status_text(entry, panel_w: int = 360) -> str:
+    """Chữ trạng thái bên phải của một dòng trong khung SỰ CỐ ĐANG DIỄN RA."""
+    is_down = entry.get("status") == "down"
+    _icon, incident_label, _color = _pinned_incident_style(entry)
+    clock = pinned_layout.short_time(entry.get("time", ""))
+    # Mục ghim MẤT GIÁM SÁT đã phục hồi phải hiện "GIÁM SÁT LẠI", không lẫn với
+    # "ĐÃ PHỤC HỒI" chung của trạm mạng.
+    monitor = TYPE_MONITOR_LOST in (entry.get("types") or set())
+    # SDH đã phục hồi phải hiện rõ là SDH UP / SDH SCREEN UP, không lẫn với
+    # "ĐÃ UP" chung của trạm mạng.
+    sdh_up_label = pinned_layout.recovery_label(entry.get("types", set()))
+    if panel_w >= 520:
+        if is_down:
+            return incident_label
+        if monitor:
+            return "GIÁM SÁT LẠI"
+        return f"{incident_label} • {sdh_up_label or 'ĐÃ PHỤC HỒI'}"
+    if is_down:
+        return f"{pinned_layout.short_label(entry.get('types', set()))} {clock}".strip()
+    return f"{sdh_up_label or 'ĐÃ UP'} {clock}".strip()
 
 
 def _get_runtime_base_dir() -> str:
@@ -111,6 +312,21 @@ def _get_runtime_base_dir() -> str:
 
 
 class UIScadaMonitor(ctk.CTkFrame):
+    # ── LOẠT dòng láng giềng (xem _NEIGHBOR_BURST_* ở đầu file) ──────────────
+    # Để ở MỨC LỚP: đối tượng dựng thẳng bằng `object.__new__` trong test không chạy
+    # `__init__` vẫn đọc được giá trị mặc định, và test gán lại trên instance để tiêm
+    # ngưỡng / cửa sổ / đồng hồ giả.
+    _neighbor_burst = None                  # trạng thái LOẠT đang mở (dict) hoặc None
+    _neighbor_burst_count = _NEIGHBOR_BURST_COUNT
+    _neighbor_burst_window_seconds = _NEIGHBOR_BURST_WINDOW_SECONDS
+    _neighbor_clock = None                  # None ⇒ dùng time.monotonic
+
+    # ── Bộ canh MẤT GIÁM SÁT (xem _MONITOR_* ở đầu file) ─────────────────────
+    # Mức LỚP để đối tượng dựng bằng `object.__new__` trong test đọc được mặc định.
+    _monitor_bad_since = None               # mốc rời "connected" của chuỗi xấu đang diễn ra
+    _monitor_lost_open = None               # đợt mất giám sát ĐANG mở (dict) hoặc None
+    _monitor_clock = None                   # None ⇒ dùng time.time
+
     def __init__(self, master, **kwargs):
         super().__init__(master, fg_color=Style.BG_MAIN, **kwargs)
 
@@ -147,6 +363,10 @@ class UIScadaMonitor(ctk.CTkFrame):
 
         self._siren_active   = False
         self._active_critical_alerts = set()
+        # Nhận ra DÒNG LẶP của cùng một sự cố: một sự cố trạm trên SolarWinds sinh
+        # nhiều dòng (timeout rồi nhiều câu "Node … is Down.") nên chỉ dòng MỚI mới
+        # được đưa vào bộ phát âm thanh.
+        self._incident_tracker = IncidentTracker()
         self._incidents      = []         # tất cả incidents (không filter)
         self._display_rows   = []         # list widget tương ứng hiển thị
         self._pinned_incidents = {}
@@ -178,6 +398,11 @@ class UIScadaMonitor(ctk.CTkFrame):
         self.after(100, self._drain_external_callbacks)
         # Bắt đầu vòng lặp cập nhật thumbnail
         self.after(1000, self._refresh_thumbnail_loop)
+        # Bắt đầu vòng canh MẤT GIÁM SÁT (phiên SolarWinds hết hạn / mất mạng /
+        # cửa sổ trình duyệt bị đóng): đưa một event lên nhật ký và kêu tiếng.
+        self._monitor_bad_since = None
+        self._monitor_lost_open = None
+        self.after(_MONITOR_WATCH_INTERVAL_MS, self._monitor_watch_loop)
 
     # ──────────────────────────────────────────────────────────
     #   BUILD UI
@@ -934,7 +1159,19 @@ class UIScadaMonitor(ctk.CTkFrame):
         for row, (event_type, label) in enumerate(_ALERT_AUDIO_TYPES):
             self._make_alert_audio_row(grid, row, label, event_type)
 
-        voice_group = self._setting_group(parent, "Giọng đọc")
+        voice_group = self._setting_group(
+            parent, "Giọng đọc",
+            "Âm lượng giọng đọc chỉnh riêng, không đụng tới âm lượng còi / tiếng cảnh báo.",
+        )
+        # Thanh trượt âm lượng GIỌNG ĐỌC: cùng kiểu và cùng cách nạp như thanh "ÂM
+        # LƯỢNG TỔNG" ở trên. Giá trị đang dùng của bộ phát âm thanh (đã lưu trong
+        # phiên) được ưu tiên hơn mặc định `_DEFAULT_VOICE_VOLUME`.
+        voice_getter = getattr(self._audio, "get_voice_volume", None)
+        voice_vol = float(voice_getter()) if callable(voice_getter) else _DEFAULT_VOICE_VOLUME
+        self.slider_voice_vol, self.lbl_voice_vol_pct = self._setting_slider(
+            voice_group, "ÂM LƯỢNG GIỌNG ĐỌC", 0, 1, 20,
+            voice_vol, f"{int(voice_vol * 100)}%", self._on_voice_volume_change,
+        )
         tts_f = ctk.CTkFrame(voice_group, fg_color="transparent")
         tts_f.pack(fill="x", padx=14, pady=(0, 10))
 
@@ -1438,6 +1675,15 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._audio.set_event_muted(event_type, muted)
         print(f"[UI] {'MUTE' if muted else 'BẬT ÂM'} {event_type}")
 
+    def _on_voice_volume_change(self, val):
+        """Âm lượng giọng đọc (riêng, không nhân vào âm lượng tiếng cảnh báo)."""
+        vol = float(val)
+        self._audio.set_voice_volume(vol)
+        label = getattr(self, "lbl_voice_vol_pct", None)
+        if label is not None:
+            label.configure(text=f"{int(vol*100)}%")
+        print(f"[UI] Âm lượng giọng đọc: {int(vol*100)}%")
+
     def _on_voice_toggle(self):
         enabled = self._voice_var.get()
         self._audio.set_voice_enabled(enabled)
@@ -1458,6 +1704,10 @@ class UIScadaMonitor(ctk.CTkFrame):
         if self._scraper.is_running():
             self._scraper.stop()
             self._vision.stop()
+            # Người trực bấm DỪNG: kết thúc cảnh báo mất giám sát đang mở, KHÔNG
+            # phát tiếng phục hồi (không còn giám sát gì để mà "đã trở lại").
+            self._monitor_bad_since = None
+            self._end_monitor_lost_round()
             self.btn_toggle.configure(text="▶  Bắt đầu Giám sát", fg_color=Style.COLOR_SUCCESS)
             self._set_status("⚫ Đã dừng", _COLOR_DISCONNECTED)
         else:
@@ -1551,7 +1801,7 @@ class UIScadaMonitor(ctk.CTkFrame):
                 pass
 
             if combined_events:
-                filtered = EventFilter.filter_events(combined_events)
+                filtered = self._filter_incoming_events(combined_events)
                 if filtered:
                     self._process_events(filtered)
 
@@ -1570,6 +1820,26 @@ class UIScadaMonitor(ctk.CTkFrame):
         finally:
             self.after(100, self._drain_external_callbacks)
 
+    def _filter_incoming_events(self, raw_events):
+        """Lọc cả lượt event; MỘT event hỏng không được làm mất cả lượt.
+
+        `EventFilter.filter_events` nhận cả list nên một phần tử không phải dict
+        (dữ liệu scraper méo) làm cả lời gọi ném lỗi và mọi event còn lại — kể cả
+        sự cố thật — bị bỏ. Khi đó lọc lại TỪNG event một, bỏ riêng event hỏng.
+        """
+        try:
+            return EventFilter.filter_events(raw_events)
+        except Exception as e:
+            print(f"[UI] Lỗi lọc cả lượt event ({e}); lọc lại từng event.")
+
+        filtered = []
+        for ev in raw_events:
+            try:
+                filtered.extend(EventFilter.filter_events([ev]))
+            except Exception as e:
+                print(f"[UI] Bỏ event lỗi khi lọc: {e}")
+        return filtered
+
     def _alarm_key(self, event_type: str, node: str) -> tuple[str, str]:
         normalized_node = EventFilter.normalize_node_key(node or "")
         return event_type, normalized_node
@@ -1586,12 +1856,12 @@ class UIScadaMonitor(ctk.CTkFrame):
         return EventFilter.normalize_node_key(node or "")
 
     def _pin_event_key(self, event_meta: dict) -> str:
-        """Tạo khóa pin riêng cho từng interface trên cùng một node."""
-        node_key = self._pin_node_key(event_meta.get("node", ""))
-        interface = (event_meta.get("interface") or "").casefold()
-        if event_meta.get("target_type") == "interface" and interface:
-            return f"{node_key}|interface|{interface}"
-        return node_key
+        """Tạo khóa pin riêng cho từng interface trên cùng một node.
+
+        Dùng CHUNG `EventFilter.target_key` với bộ đếm sự cố lặp và bộ phát âm
+        thanh: khoá trạm, cộng `|interface|<cổng>` cho sự cố cổng.
+        """
+        return EventFilter.target_key(event_meta)
 
     def _upsert_pinned_event(self, ev):
         """Thêm/cập nhật một sự cố còn tồn tại vào khung pin."""
@@ -1636,14 +1906,21 @@ class UIScadaMonitor(ctk.CTkFrame):
 
     def _mark_pinned_recovered(self, event):
         """Đánh dấu sự cố đã phục hồi, tích xanh 15s rồi tự xóa khỏi khung pin."""
+        recovered_target = ""
         if isinstance(event, dict):
-            key = self._pin_event_key(EventFilter.describe_target(event))
+            meta = EventFilter.describe_target(event)
+            key = self._pin_event_key(meta)
+            recovered_target = meta.get("display_target") or ""
         else:
             key = self._pin_node_key(event)
         entry = self._pinned_incidents.get(key)
         if entry is None:
             return
         entry["status"] = "recovered"
+        # Dòng hiển thị của mục ghim đi theo chính event PHỤC HỒI (điểm đầu → điểm
+        # cuối của câu Up), không giữ lại chữ của câu Down cũ.
+        if recovered_target:
+            entry["display_target"] = recovered_target
         self._refresh_pinned_view()
 
         old_job = self._pinned_remove_jobs.pop(key, None)
@@ -1766,21 +2043,16 @@ class UIScadaMonitor(ctk.CTkFrame):
     def _render_pinned_item(self, entry, panel_w: int = 360):
         """Tạo widget DÒNG cho một sự cố và TRẢ VỀ nó (không tự đặt vị trí)."""
         is_down = entry["status"] == "down"
-        icon, incident_label, incident_color = self._pinned_incident_style(entry)
+        icon, incident_label, incident_color = _pinned_incident_style(entry)
         color = incident_color if is_down else Style.COLOR_SUCCESS
 
         row = ctk.CTkFrame(self._pinned_items_frame, fg_color=Style.BG_CARD,
                            corner_radius=8, border_color=color, border_width=1)
 
-        clock = pinned_layout.short_time(entry.get("time", ""))
+        right_text = _pinned_status_text(entry, panel_w)
         if panel_w >= 520:
-            right_text = incident_label if is_down else f"{incident_label} • ĐÃ PHỤC HỒI"
             max_px = max(90, panel_w - (230 if is_down else 320))
         else:
-            if is_down:
-                right_text = f"{pinned_layout.short_label(entry.get('types', set()))} {clock}".strip()
-            else:
-                right_text = f"ĐÃ UP {clock}".strip()
             max_px = max(90, panel_w - 165)
         # Nút xoá riêng dòng này khỏi khung (không xoá lịch sử sự kiện).
         ctk.CTkButton(
@@ -1808,14 +2080,7 @@ class UIScadaMonitor(ctk.CTkFrame):
     @staticmethod
     def _pinned_incident_style(entry):
         """Trả về biểu tượng, nhãn và màu nhận diện của sự cố đang pin."""
-        event_types = entry.get("types", set())
-        if TYPE_SDH_STUCK in event_types:
-            return "🧊", "SDH TREO ROI", "#7C3AED"
-        if TYPE_SDH_DOWN in event_types:
-            return "📡", "SDH ĐỨT TUYẾN", "#A855F7"
-        if TYPE_INTERFACE in event_types:
-            return "🔌", "INTERFACE DOWN", Style.COLOR_WARNING
-        return "●", "NODE DOWN", Style.COLOR_DANGER
+        return _pinned_incident_style(entry)
 
     def _bind_pinned_context_menu(self, row, key: str, title: str = ""):
         """Gắn menu chuột phải xóa riêng dòng đang được pin."""
@@ -1840,32 +2105,50 @@ class UIScadaMonitor(ctk.CTkFrame):
 
         bind_recursive(row)
 
+    @staticmethod
+    def _incident_from_log_row(row) -> dict:
+        """Một dòng CSV → event nội bộ của nhật ký.
+
+        Dòng CSV CŨ ghi phục hồi SDH là NODE_UP (kèm tên trạm SDH): phân loại lại
+        ngay khi nạp để nhật ký, khung ghim và thao tác sau đó đều coi đó là SDH UP
+        (tuyến) / SDH SCREEN UP (màn hình ROI). Sự cố nạp lại không còn câu thông
+        báo nên chỉ có tên trạm để phân biệt.
+        """
+        event = {
+            "time": row.get("timestamp", ""),
+            "node": row.get("node", ""),
+            "event_type": row.get("event_type", ""),
+            "message": "",
+            "is_ack": row.get("acknowledged") == "Yes",
+        }
+        if event["event_type"] == TYPE_UP:
+            kind = EventFilter.recovery_kind(event)
+            if kind in (TYPE_SDH_UP, TYPE_SDH_SCREEN_UP):
+                event["event_type"] = kind
+        return event
+
     def _load_recent_incidents(self):
         """Khôi phục tối đa 100 event gần nhất để có thể ACK sau khi mở lại app."""
         rows = self._logger.read_incidents(limit=_MAX_DISPLAY_ROWS)
-        events = [
-            {
-                "time": row.get("timestamp", ""),
-                "node": row.get("node", ""),
-                "event_type": row.get("event_type", ""),
-                "message": "",
-                "is_ack": row.get("acknowledged") == "Yes",
-            }
-            for row in rows
-        ]
+        events = [self._incident_from_log_row(row) for row in rows]
 
         self._incidents = list(reversed(events))
         # Cả lượt khôi phục chỉ vẽ lại khung sự cố MỘT lần ở cuối.
         self._pinned_refresh_suspended = True
         try:
             for event in events:
+                # Đợt MẤT GIÁM SÁT cũ KHÔNG được nạp lại thành sự cố đang mở: phiên
+                # giám sát của nó đã kết thúc nên cảnh báo cũ không còn ý nghĩa. Dòng
+                # vẫn nằm trong nhật ký (lịch sử) và vẫn ACK/xóa được như cũ.
+                if event["event_type"] == TYPE_MONITOR_LOST:
+                    continue
                 if not event["is_ack"] and event["event_type"] in _PINNED_EVENT_TYPES:
                     if event["event_type"] in _CRITICAL_EVENT_TYPES:
                         self._active_critical_alerts.add(
                             self._alarm_key(event["event_type"], event["node"])
                         )
                     self._upsert_pinned_event(event)
-                elif event["event_type"] == TYPE_UP:
+                elif EventFilter.is_recovery_type(event["event_type"]):
                     self._resolve_alarm_node(event["node"])
                     self._mark_pinned_recovered(event)
             self._seed_pinned_from_active()
@@ -1883,66 +2166,231 @@ class UIScadaMonitor(ctk.CTkFrame):
         self._rebuild_filtered_view()
         self._refresh_stats()
 
+    def _has_open_node_down_incident(self, node: str) -> bool:
+        """Trạm này có sự cố NODE_DOWN đang mở không (cảnh báo đang kêu HOẶC mục ghim loại node)."""
+        station_key = EventFilter.normalize_node_key(node or "")
+        if not station_key:
+            return False
+        if (TYPE_NODE, station_key) in self._active_critical_alerts:
+            return True
+        entry = self._pinned_incidents.get(station_key)
+        return bool(
+            entry
+            and entry.get("status") == "down"
+            and (entry.get("target_type") or "node") != "interface"
+        )
+
+    def _has_open_port_down_incident(self, event) -> bool:
+        """ĐÚNG CỔNG của event này có mục ghim đang ở trạng thái "down" không."""
+        key = EventFilter.target_key(event) if isinstance(event, dict) else ""
+        if not key:
+            return False
+        entry = self._pinned_incidents.get(key)
+        return bool(entry and entry.get("status") == "down")
+
+    def _filtered_out_closes_open_incident(self, event) -> bool:
+        """Event PHỤC HỒI bị bộ lọc của người vận hành loại: có sự cố ĐANG MỞ của
+        cùng mục tiêu để đóng không?
+
+        Chỉ những event như vậy mới được xử lý tiếp; còn lại bỏ hẳn — bộ lọc không
+        được nuốt câu phục hồi (sự cố treo mãi), nhưng cũng không được làm sống lại
+        một dòng phục hồi mà người trực đã chủ động chặn.
+        """
+        if not isinstance(event, dict):
+            return False
+        if not EventFilter.is_recovery_type(event.get("event_type", "")):
+            return False
+        meta = EventFilter.describe_target(event)
+        if meta["target_type"] == "interface":
+            return self._has_open_port_down_incident(event)
+        return self._has_open_node_down_incident(meta["node"] or event.get("node", ""))
+
+    def _opens_a_new_incident(self, event, event_type: str) -> bool:
+        """Event này có ĐANG MỞ một sự cố mà sổ cảnh báo chưa có không?
+
+        Dùng để bảo đảm "cứ thấy Down là báo": sự cố CHƯA có trong sổ (khoá cảnh
+        báo nghiêm trọng / mục ghim của cổng) thì là sự cố MỚI, kể cả khi bộ đếm
+        dòng lặp tưởng đây là dòng lặp (câu Up của lần trước bị mất ở tầng dưới nên
+        bộ đếm vẫn nhớ trạng thái "down").
+
+        - Loại NGHIÊM TRỌNG (NODE_DOWN / SDH_DOWN / SDH_STUCK): sổ là
+          `_active_critical_alerts` (đúng khoá `_alarm_key`).
+        - INTERFACE_DOWN: sổ là mục ghim CỦA ĐÚNG CỔNG đó chưa phục hồi; khung ghim
+          đang tắt thì không kết luận được ⇒ trả False (giữ nguyên quyết định của bộ
+          đếm dòng lặp).
+        """
+        if event_type in _CRITICAL_EVENT_TYPES:
+            key = self._alarm_key(event_type, (event or {}).get("node", ""))
+            return key not in self._active_critical_alerts
+        if event_type == TYPE_INTERFACE:
+            pin_var = getattr(self, "_pin_active_var", None)
+            if pin_var is None or not pin_var.get():
+                return False
+            return not self._has_open_port_down_incident(event)
+        return False
+
     def _process_events(self, events):
         grouped_events = self._group_neighbor_events(events)
         fresh_events = []
+        report_events = []          # event MỚI và KHÔNG lặp → mới báo âm thanh
+        filtered_out_skips = 0
+        burst_folds = 0             # số lượt dòng láng giềng gộp vào loạt đang mở
         needs_full_rebuild = False
         # 1. Ghi log + cập nhật state + đưa vào danh sách nội bộ (chưa vẽ UI, chưa phát âm)
         # Cả lượt event chỉ vẽ lại khung sự cố MỘT lần ở cuối vòng lặp.
+        # MỘT event lỗi KHÔNG được làm rơi cả lượt: lỗi ở event nào thì báo rồi đi
+        # tiếp event kế (xem khối try/except trong vòng lặp).
         self._pinned_refresh_suspended = True
         try:
             for ev in grouped_events:
-                self._logger.log_incident(ev)
-                etype = ev.get("event_type", "")
-                node  = ev.get("node", "")
-                if etype in _CRITICAL_EVENT_TYPES:
-                    self._active_critical_alerts.add(self._alarm_key(etype, node))
-                    self._upsert_pinned_event(ev)
-                elif etype == TYPE_INTERFACE:
-                    self._upsert_pinned_event(ev)
-                elif etype == TYPE_UP:
-                    # Up của MỘT CỔNG chỉ gỡ mục ghim của cổng đó; cảnh báo Node Down
-                    # (và còi) của trạm chỉ đóng khi chính node/SDH báo Up.
-                    if EventFilter.describe_target(ev)["target_type"] != "interface":
-                        self._resolve_alarm_node(node)
-                    self._mark_pinned_recovered(ev)
-                is_fresh, truncated = self._add_row(ev, rebuild=False)
-                if is_fresh:
-                    fresh_events.append(ev)
-                else:
-                    # Event bị gộp vào dòng neighbor đã render sẵn -> badge/message
-                    # của dòng đó đã đổi, phải rebuild toàn bộ mới cập nhật đúng.
-                    needs_full_rebuild = True
-                needs_full_rebuild = needs_full_rebuild or truncated
+                queued_for_audio = False
+                try:
+                    # Event PHỤC HỒI mà bộ lọc của người vận hành đã loại (scraper gắn cờ
+                    # `filtered_out`): có sự cố đang mở của đúng mục tiêu thì xử lý như một
+                    # phục hồi BÌNH THƯỜNG (đóng cảnh báo, mục ghim phục hồi, log, nhật ký,
+                    # tiếng phục hồi); không có gì để đóng thì bỏ hẳn — không log, không
+                    # nhật ký, không âm thanh.
+                    if ev.get("filtered_out") and not self._filtered_out_closes_open_incident(ev):
+                        filtered_out_skips += 1
+                        continue
+                    # LOẠT dòng láng giềng: một loạt (từ _NEIGHBOR_BURST_COUNT dòng trong
+                    # cửa sổ) là dấu hiệu NODE rớt ⇒ MỘT cảnh báo NODE_DOWN cho cả loạt.
+                    # Dòng đến thêm khi loạt còn mở chỉ cập nhật số đếm / danh sách trạm,
+                    # KHÔNG hú còi lại (bấm tắt còi một lần là im cho cả loạt).
+                    if ev.get("is_neighbor_group"):
+                        ev, folded = self._advance_neighbor_burst(ev)
+                        if folded:
+                            burst_folds += 1
+                            needs_full_rebuild = True
+                            continue
+                    # Dòng "Node <tên> is Up." của trạm LUÔN là một PHỤC HỒI (ghi log, lên
+                    # nhật ký, gửi âm thanh NODE_UP) — có hay không có sự cố NODE_DOWN
+                    # đang mở. Dòng LẶP của cùng phục hồi vẫn bị bộ đếm chặn âm thanh bên
+                    # dưới, nên "… is responding again …" rồi "Node … is Up." trong cửa sổ
+                    # lặp chỉ kêu MỘT lần.
+                    # Bộ đếm sự cố lặp phải thấy MỌI event theo đúng thứ tự xử lý, kể cả
+                    # event không lên nhật ký: dòng lặp vẫn ghi log/giữ cảnh báo nhưng
+                    # KHÔNG được hú còi lại cho cùng một sự cố. Riêng event ĐẠI DIỆN cho
+                    # loạt láng giềng đã được giới hạn tần suất bằng cửa sổ 120 giây của
+                    # chính loạt, nên luôn được báo.
+                    #
+                    # THỨ TỰ BẮT BUỘC: quyết định âm thanh + trạng thái cảnh báo đứng
+                    # TRƯỚC và KHÔNG phụ thuộc vào ghi log / vẽ dòng. Thiếu tiếng cảnh báo
+                    # là bỏ sót sự cố, còn lỗi ở khâu phụ (log, nhật ký, khung ghim) chỉ
+                    # là khâu phụ — event đó vẫn phải được gửi cho âm thanh.
+                    is_new_incident = (
+                        True if ev.get("is_neighbor_burst")
+                        else self._incident_tracker.observe(ev)
+                    )
+                    etype = ev.get("event_type", "")
+                    node  = ev.get("node", "")
+                    # DOWN LUÔN ĐƯỢC BÁO: event ĐANG MỞ một sự cố mà sổ cảnh báo /
+                    # mục ghim chưa có (xem `_opens_a_new_incident`) là sự cố MỚI, bất
+                    # kể bộ đếm dòng lặp nói gì. Bộ đếm chỉ nhận ra dòng lặp khi MỌI
+                    # câu Up tới được giao diện; câu Up bị mất ở tầng dưới ⇒ cảnh báo
+                    # vẫn mở mà bộ đếm vẫn nhớ "down" ⇒ lần rớt LẠI thật bị coi là dòng
+                    # lặp và MẤT TIẾNG. Thà kêu thừa còn hơn bỏ sót sự cố.
+                    if not is_new_incident and self._opens_a_new_incident(ev, etype):
+                        is_new_incident = True
+                    if etype in _CRITICAL_EVENT_TYPES:
+                        self._active_critical_alerts.add(self._alarm_key(etype, node))
+                        self._upsert_pinned_event(ev)
+                    elif etype == TYPE_INTERFACE:
+                        self._upsert_pinned_event(ev)
+                    elif etype == TYPE_MONITOR_LOST:
+                        # Mất giám sát: vào khung SỰ CỐ ĐANG DIỄN RA như một sự cố
+                        # đang mở, nhưng KHÔNG thuộc _CRITICAL_EVENT_TYPES (không
+                        # hú còi lặp; tiếng cảnh báo do bộ canh gửi).
+                        self._upsert_pinned_event(ev)
+                    elif EventFilter.is_recovery_type(etype):
+                        # Up của MỘT CỔNG chỉ gỡ mục ghim của cổng đó; cảnh báo Node Down
+                        # (và còi) của trạm chỉ đóng khi chính node/SDH báo Up.
+                        if EventFilter.describe_target(ev)["target_type"] != "interface":
+                            self._resolve_alarm_node(node)
+                        self._mark_pinned_recovered(ev)
+                    self._logger.log_incident(ev)
+                    is_fresh, truncated = self._add_row(ev, rebuild=False)
+                    if is_fresh:
+                        fresh_events.append(ev)
+                        if is_new_incident:
+                            report_events.append(ev)
+                            queued_for_audio = True
+                        else:
+                            # Dòng LẶP của cùng sự cố (cửa sổ 20 s): không hú còi
+                            # lại. Ghi log chẩn đoán để phân biệt "im vì lặp" với
+                            # "im vì lỗi" khi người trực báo mất âm báo.
+                            self._log_audio_skip(
+                                ev, "is_new_incident=False (dòng lặp trong cửa sổ 20 s)"
+                            )
+                    else:
+                        # Event bị gộp vào dòng neighbor đã render sẵn -> badge/message
+                        # của dòng đó đã đổi, phải rebuild toàn bộ mới cập nhật đúng.
+                        needs_full_rebuild = True
+                        self._log_audio_skip(
+                            ev, "is_fresh=False (gộp vào dòng láng giềng đã có)"
+                        )
+                    needs_full_rebuild = needs_full_rebuild or truncated
+                except Exception as e:
+                    print(f"[UI] Lỗi xử lý event: {e}")
+                    # Khâu phụ lỗi ⇒ coi như event MỚI và vẫn gửi cho âm thanh: im
+                    # lặng vì một dòng log/nhật ký hỏng là mất sự cố thật.
+                    if not queued_for_audio and isinstance(ev, dict):
+                        report_events.append(ev)
+                        queued_for_audio = True
         finally:
             self._pinned_refresh_suspended = False
-        self._refresh_pinned_view()
 
         # 2. Vẽ event mới lên nhật ký TRƯỚC khi phát âm thanh. Khi có event bị
         # gộp vào dòng cũ hoặc danh sách vừa bị cắt bớt, phải rebuild toàn bộ
         # để khớp lại đúng nội dung; ngược lại chỉ cần chèn thêm các dòng mới
         # lên đầu, tránh huỷ/vẽ lại toàn bộ danh sách mỗi lần có event tới.
-        if needs_full_rebuild:
-            self._rebuild_filtered_view()
-        else:
-            for ev in fresh_events:
-                if self._row_visible(ev):
-                    self._render_row(ev, insert_top=True)
-            self._update_event_footer()
-        self._refresh_stats()
+        # Lỗi ở khâu VẼ (khung ghim / nhật ký / thống kê) không được nuốt tiếng
+        # cảnh báo ⇒ âm thanh nằm trong finally.
+        try:
+            self._refresh_pinned_view()
+            if needs_full_rebuild:
+                self._rebuild_filtered_view()
+            else:
+                for ev in fresh_events:
+                    if self._row_visible(ev):
+                        self._render_row(ev, insert_top=True)
+                self._update_event_footer()
+            self._refresh_stats()
+        finally:
+            # 3. Phát âm thanh sau khi event đã hiển thị, để không bị chen trước UI.
+            # Các event neighbor bị gộp vào dòng đã tồn tại (is_fresh=False) không
+            # phát lại âm thanh vì cảnh báo đó vẫn đang kêu liên tục; dòng LẶP của cùng
+            # một sự cố cũng vậy (đã báo ở lần đầu, xem IncidentTracker).
+            # MỘT lời gọi cho cả lượt: bộ phát âm thanh tự gộp beep/giọng nói và tự
+            # quyết định còi theo đúng danh sách sự cố nghiêm trọng còn tồn tại.
+            if report_events:
+                self._notify_audio([
+                    (ev.get("event_type", ""), ev.get("node", ""), EventFilter.voice_kind(ev))
+                    for ev in report_events
+                ])
 
-        # 3. Phát âm thanh sau khi event đã hiển thị, để không bị chen trước UI.
-        # Các event neighbor bị gộp vào dòng đã tồn tại (is_fresh=False) không
-        # phát lại âm thanh vì cảnh báo đó vẫn đang kêu liên tục.
-        # MỘT lời gọi cho cả lượt: bộ phát âm thanh tự gộp beep/giọng nói và tự
-        # quyết định còi theo đúng danh sách sự cố nghiêm trọng còn tồn tại.
-        if fresh_events:
-            self._notify_audio([
-                (ev.get("event_type", ""), ev.get("node", ""), EventFilter.voice_kind(ev))
-                for ev in fresh_events
-            ])
-
+        if burst_folds:
+            print(f"[UI] Gộp {burst_folds} lượt dòng láng giềng vào loạt NODE DOWN đang mở.")
+        if filtered_out_skips:
+            print(f"[UI] Bỏ qua {filtered_out_skips} dòng phục hồi bị bộ lọc loại (không có sự cố đang mở).")
         print(f"[UI] Đã cập nhật {len(fresh_events)}/{len(grouped_events)} sự cố mới lên bảng.")
+
+    def _log_audio_skip(self, event, reason: str):
+        """Ghi MỘT dòng chẩn đoán khi một event bị loại khỏi âm thanh.
+
+        Chỉ ghi log (qua `AudioAlert._log` → `logs/audio_diagnostic.log`), KHÔNG
+        đổi hành vi phát âm thanh. Mọi lỗi ở khâu ghi log đều bị nuốt: log không
+        bao giờ được làm rơi lượt event.
+        """
+        try:
+            log = getattr(self._audio, "_log", None)
+            if not callable(log):
+                return
+            event = event if isinstance(event, dict) else {}
+            log(f"UI bỏ âm thanh: {event.get('event_type', '')}:"
+                f"{str(event.get('node', ''))[:40]} — {reason}")
+        except Exception:
+            pass
 
     def _notify_audio(self, events):
         """Gửi MỘT lượt event cho bộ phát âm thanh kèm danh sách sự cố còn tồn tại.
@@ -1955,6 +2403,12 @@ class UIScadaMonitor(ctk.CTkFrame):
             self._audio.notify(list(events), set(self._active_critical_alerts))
         except Exception as e:
             print(f"[UI] Lỗi gửi tín hiệu âm thanh: {e}")
+            # Thà có ba tiếng cảnh báo còn hơn im: gửi thẳng tiếng báo động thô,
+            # trong try/except RIÊNG để lỗi ở đây cũng không làm rơi lượt event.
+            try:
+                self._audio.beep_warning()
+            except Exception as beep_error:
+                print(f"[UI] Lỗi phát tiếng báo động: {beep_error}")
         self._sync_siren_ui()
 
     def _sync_siren_ui(self):
@@ -1984,6 +2438,154 @@ class UIScadaMonitor(ctk.CTkFrame):
     def _on_status_change(self, status):
         self._status_queue.put(status)
 
+    # ──────────────────────── MẤT GIÁM SÁT ────────────────────
+    # Xem _MONITOR_* ở đầu file: khi phiên SolarWinds hết hạn / mất mạng / cửa sổ
+    # trình duyệt bị đóng, app không còn theo dõi được gì nữa ⇒ phải có MỘT event
+    # trên nhật ký và TIẾNG CẢNH BÁO, thay vì im lặng.
+    def _monitor_now(self) -> float:
+        """Thời điểm hiện tại của bộ canh (đồng hồ tiêm được khi test)."""
+        clock = self._monitor_clock
+        return float(clock()) if callable(clock) else time.time()
+
+    def _monitor_poll_interval(self) -> float:
+        """Chu kỳ quét đang cấu hình, dùng cho ngưỡng `last_ok` quá cũ."""
+        try:
+            return float(self._scraper.config.get("poll_interval", _DEFAULT_SW_POLL))
+        except Exception:
+            return float(_DEFAULT_SW_POLL)
+
+    def _monitor_watch_loop(self):
+        """Nhịp `self.after` (5 giây): đọc health rồi cập nhật cảnh báo mất giám sát.
+
+        Lỗi ở bộ canh KHÔNG được làm dừng vòng: nhịp kế tiếp luôn được hẹn lại.
+        """
+        try:
+            self._check_monitor_health()
+        except Exception as e:
+            print(f"[UI] Lỗi bộ canh mất giám sát: {e}")
+        finally:
+            self.after(_MONITOR_WATCH_INTERVAL_MS, self._monitor_watch_loop)
+
+    def _check_monitor_health(self, now=None):
+        """Một lần canh: chỉ chạy khi người trực ĐANG bật giám sát."""
+        now = self._monitor_now() if now is None else float(now)
+
+        scraper = getattr(self, "_scraper", None)
+        try:
+            running = bool(scraper is not None and scraper.is_running())
+        except Exception as e:
+            print(f"[UI] Không đọc được trạng thái chạy của scraper: {e}")
+            running = False
+
+        if not running:
+            # Người trực bấm DỪNG: kết thúc mọi cảnh báo mất giám sát đang mở mà
+            # KHÔNG phát tiếng phục hồi (không còn gì để giám sát nữa).
+            self._monitor_bad_since = None
+            self._end_monitor_lost_round()
+            return
+
+        try:
+            health = scraper.get_health()
+        except Exception as e:
+            print(f"[UI] Không đọc được tình trạng scraper: {e}")
+            return
+
+        decision = evaluate_monitor_health(
+            health, now,
+            bad_since=self._monitor_bad_since,
+            poll_interval=self._monitor_poll_interval(),
+        )
+        if not decision["known"]:
+            # Scraper bản cũ / đối tượng giả: KHÔNG biết ⇒ không báo, cũng không
+            # đóng đợt mất đang mở (không được bịa ra một phục hồi).
+            return
+
+        self._monitor_bad_since = decision["bad_since"]
+        if decision["lost"]:
+            self._raise_monitor_lost(decision, now)
+        else:
+            self._clear_monitor_lost(decision, now)
+
+    def _raise_monitor_lost(self, decision, now):
+        """Mở đợt mất giám sát MỚI, hoặc nhắc lại tiếng mỗi 2 phút cho đợt đang mở."""
+        open_round = self._monitor_lost_open
+        if open_round is None:
+            event = {
+                "time": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+                "node": _MONITOR_NODE_NAME,
+                "event_type": TYPE_MONITOR_LOST,
+                "message": f"Mất giám sát SolarWinds: {decision['reason']}",
+            }
+            self._monitor_lost_open = {
+                "since": float(decision.get("since") or now),
+                "event": event,
+                "last_audio": float(now),
+                "silenced": False,
+            }
+            # Đi CÙNG đường với event thường: log CSV, một dòng nhật ký, khung ghim
+            # (sự cố đang mở) và tiếng cảnh báo MONITOR_LOST.
+            self._process_events([event])
+            return
+
+        if open_round.get("silenced"):
+            # Người trực đã bấm tắt còi (kill switch) hoặc ACK dòng đó: im cho hết
+            # ĐỢT mất này. Đợt mất sau lại kêu.
+            return
+        if (float(now) - float(open_round.get("last_audio", now))) >= _MONITOR_LOST_REPEAT_SECONDS:
+            open_round["last_audio"] = float(now)
+            # Nhắc lại CHỈ tiếng: không thêm dòng nhật ký, không ghi log mới.
+            self._notify_audio([(TYPE_MONITOR_LOST, _MONITOR_NODE_NAME, TYPE_MONITOR_LOST)])
+
+    def _clear_monitor_lost(self, decision, now):
+        """Kết nối đã trở lại: một event phục hồi MONITOR_UP (log, nhật ký, tiếng)."""
+        open_round = self._monitor_lost_open
+        if open_round is None:
+            return
+        self._monitor_lost_open = None
+        minutes = max(1, int(round((float(now) - float(open_round.get("since", now))) / 60.0)))
+        event = {
+            "time": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+            "node": _MONITOR_NODE_NAME,
+            "event_type": TYPE_MONITOR_UP,
+            "message": f"Giám sát SolarWinds đã trở lại sau {minutes} phút",
+        }
+        open_round["event"] = event
+        self._process_events([event])
+
+    def _end_monitor_lost_round(self):
+        """Kết thúc ĐỢT mất giám sát đang mở mà KHÔNG phát tiếng phục hồi.
+
+        Dùng khi người trực bấm dừng giám sát: cảnh báo mất giám sát (và việc nhắc
+        lại tiếng) phải kết thúc ngay, nhưng không được báo "đã trở lại" — app đâu
+        còn theo dõi SolarWinds.
+        """
+        open_round = self._monitor_lost_open
+        if open_round is None:
+            return
+        self._monitor_lost_open = None
+        try:
+            self._mark_pinned_recovered(open_round.get("event") or {})
+        except Exception as e:
+            print(f"[UI] Lỗi đóng mục ghim mất giám sát: {e}")
+
+    def _silence_monitor_lost(self, event=None):
+        """Ngừng NHẮC LẠI tiếng cho đợt mất giám sát đang mở (kill switch / ACK).
+
+        `event` là dòng nhật ký vừa được ACK: chỉ tắt tiếng khi nó ĐÚNG là dòng của
+        đợt đang mở (dòng của đợt cũ không được tắt tiếng đợt mới).
+        """
+        open_round = self._monitor_lost_open
+        if open_round is None:
+            return
+        if event is not None:
+            current = open_round.get("event") or {}
+            same = current is event or (
+                current.get("time") and current.get("time") == event.get("time")
+            )
+            if not same:
+                return
+        open_round["silenced"] = True
+
     # ──────────────────────── ROW RENDERING ───────────────────
     def _group_neighbor_events(self, events):
         grouped = []
@@ -2007,8 +2609,111 @@ class UIScadaMonitor(ctk.CTkFrame):
         first["neighbor_count"] = len(bucket)
         first["is_neighbor_group"] = True
         first["event_type"] = first.get("event_type") or TYPE_INTERFACE
+        first["neighbor_nodes"] = self._neighbor_bucket_nodes(bucket)
         first["message"] = self._format_neighbor_message(first)
         return first
+
+    @staticmethod
+    def _neighbor_bucket_nodes(bucket) -> list:
+        """Tên các TRẠM báo trong một lượt dòng láng giềng (bỏ trùng, giữ thứ tự)."""
+        names = []
+        for ev in bucket:
+            name = EventFilter.describe_target(ev)["node"] or ev.get("node", "")
+            if name and name not in names:
+                names.append(name)
+        return names
+
+    # ──────────────────────── LOẠT DÒNG LÁNG GIỀNG ────────────
+    # Xem _NEIGHBOR_BURST_COUNT / _NEIGHBOR_BURST_WINDOW_SECONDS ở đầu file: một LOẠT
+    # dòng "The neighbor … on Node <trạm> went down." là dấu hiệu node rớt (mạng
+    # chuyển kênh tín hiệu) nên phải hú còi NODE_DOWN, nhưng chỉ MỘT lần cho cả loạt.
+
+    def _neighbor_now(self) -> float:
+        """Thời điểm hiện tại của LOẠT láng giềng (đồng hồ tiêm được khi test)."""
+        clock = self._neighbor_clock
+        return clock() if callable(clock) else time.monotonic()
+
+    def _neighbor_burst_size(self) -> int:
+        return int(self._neighbor_burst_count)
+
+    def _neighbor_burst_seconds(self) -> float:
+        return float(self._neighbor_burst_window_seconds)
+
+    def _neighbor_burst_message(self, burst) -> str:
+        """Nội dung nhật ký của LOẠT: 'NEIGHBOR x3: BCC01…, BCC02…, TC2…'."""
+        label = f"NEIGHBOR x{burst.get('count', 1)}"
+        names = list(burst.get("nodes") or [])
+        return f"{label}: {', '.join(names)}" if names else label
+
+    def _neighbor_burst_event(self, event, burst) -> dict:
+        """Event NODE_DOWN ĐẠI DIỆN cho cả loạt láng giềng (MỘT dòng nhật ký).
+
+        `node` là TRẠM ĐẦU TIÊN của loạt: nhờ vậy khoá cảnh báo trong
+        `_active_critical_alerts` là `(TYPE_NODE, normalize_node_key(<trạm đầu>))`,
+        đúng khoá mà thao tác XÁC NHẬN / XOÁ của người trực dùng để đóng dòng
+        NODE_DOWN này (`_ack_event` / `_delete_event`). Không có câu phục hồi tự động
+        nào cho loạt: dòng "… came up." của láng giềng vẫn bị bỏ qua như trước.
+        """
+        return {
+            "time": event.get("time", ""),
+            "node": burst.get("node") or event.get("node", ""),
+            "message": self._neighbor_burst_message(burst),
+            "event_type": TYPE_NODE,
+            "is_neighbor_burst": True,
+            "neighbor_count": burst.get("count", 1),
+            "neighbor_nodes": list(burst.get("nodes") or []),
+            "display_target": f"NEIGHBOR x{burst.get('count', 1)}",
+            "target_type": "node",
+        }
+
+    def _advance_neighbor_burst(self, event):
+        """Cập nhật LOẠT láng giềng cho MỘT lượt dòng neighbor. Trả về (event, folded).
+
+          * loạt chưa đủ ngưỡng ⇒ trả NGUYÊN event (vẫn là sự cố mức cổng như trước);
+          * loạt VỪA đủ ngưỡng ⇒ trả event NODE_DOWN đại diện cho cả loạt (báo một lần);
+          * loạt ĐANG MỞ (trong cửa sổ) ⇒ `folded=True`: chỉ cập nhật số đếm / danh
+            sách trạm của dòng nhật ký, KHÔNG báo âm thanh lần nữa.
+
+        Hết `_NEIGHBOR_BURST_WINDOW_SECONDS` giây không có dòng láng giềng nào thì
+        loạt kết thúc; loạt sau là một cảnh báo MỚI.
+        """
+        now = self._neighbor_now()
+        arrived = int(event.get("neighbor_count") or 1)
+        burst = self._neighbor_burst
+        if burst is not None and (now - burst["last_time"]) > self._neighbor_burst_seconds():
+            burst = None                       # hết cửa sổ: loạt cũ đã kết thúc
+        if burst is None:
+            burst = {
+                "count": 0, "nodes": [], "last_time": now,
+                "promoted": False, "row": None, "node": "",
+            }
+        burst["count"] += arrived
+        burst["last_time"] = now
+        for name in (event.get("neighbor_nodes") or []):
+            if name and name not in burst["nodes"]:
+                burst["nodes"].append(name)
+        self._neighbor_burst = burst
+
+        if burst["count"] < self._neighbor_burst_size():
+            return event, False
+
+        if not burst["node"]:
+            burst["node"] = (burst["nodes"] or [event.get("node", "")])[0]
+
+        if burst["promoted"]:
+            row = burst.get("row")
+            if row is not None:
+                row["message"] = self._neighbor_burst_message(burst)
+                row["display_target"] = f"NEIGHBOR x{burst['count']}"
+                row["neighbor_count"] = burst["count"]
+                row["neighbor_nodes"] = list(burst["nodes"])
+                row["time"] = event.get("time") or row.get("time", "")
+            return None, True
+
+        burst["promoted"] = True
+        promoted = self._neighbor_burst_event(event, burst)
+        burst["row"] = promoted
+        return promoted, False
 
     def _format_neighbor_message(self, entry) -> str:
         base = entry.get("base_message") or entry.get("message") or ""
@@ -2166,20 +2871,13 @@ class UIScadaMonitor(ctk.CTkFrame):
             TYPE_UP:        (("#065f46", "#ffffff"), Style.BADGE_UP_BG),
             TYPE_SDH_DOWN:  (("#1e40af", "#ffffff"), Style.BADGE_SDH_BG),
             TYPE_SDH_STUCK: (("#7c2d12", "#ffffff"), ("#fed7aa", "#4a2412")),
+            TYPE_SDH_UP:        (("#4a148c", "#ffffff"), Style.BADGE_SDH_BG),
+            TYPE_SDH_SCREEN_UP: (("#4a148c", "#ffffff"), Style.BADGE_SDH_BG),
+            TYPE_MONITOR_LOST:  (("#7c2d12", "#ffffff"), ("#fed7aa", "#4a2412")),
         }
         fg, bg = badge_cfg.get(etype, (Style.TEXT_MAIN, Style.BG_CARD))
         
-        badge_text = etype.upper()
-        if event.get("is_neighbor_group"):
-            badge_text = f"NEIGHBOR x{event.get('neighbor_count', 1)}"
-        elif etype == TYPE_NODE:
-            badge_text = "NODE DOWN"
-        elif etype == TYPE_INTERFACE:
-            badge_text = "INTF DOWN"
-        elif etype == TYPE_SDH_STUCK:
-            badge_text = "SDH TREO"
-        elif etype == TYPE_UP:
-            badge_text = "INTF UP" if target_type == "interface" else "NODE UP"
+        badge_text = _log_type_label(event, target_type)
 
         # Content Rendering
         # cho phép hiển thị dài hơn một chút trước khi cắt để giảm dấu … quá sớm
@@ -2243,9 +2941,10 @@ class UIScadaMonitor(ctk.CTkFrame):
         if self._display_filter == _FILTER_ALL:
             return True
         if self._display_filter == _FILTER_DOWN:
-            return etype in (TYPE_NODE, TYPE_INTERFACE, TYPE_SDH_DOWN, TYPE_SDH_STUCK)
+            return etype in (TYPE_NODE, TYPE_INTERFACE, TYPE_SDH_DOWN, TYPE_SDH_STUCK,
+                             TYPE_MONITOR_LOST)
         if self._display_filter == _FILTER_UP:
-            return etype == TYPE_UP
+            return EventFilter.is_recovery_type(etype)
         return True
 
     # ──────────────────────── ACTIONS ─────────────────────────
@@ -2268,8 +2967,9 @@ class UIScadaMonitor(ctk.CTkFrame):
     def _bind_row_context_menu(self, row, event):
         """Gắn menu chuột phải (ACK + Copy + Xóa) cho một dòng sự kiện và widget con."""
         menu = tk.Menu(row, tearoff=0)
-        # ACK chỉ có ý nghĩa với sự cố (DOWN), không áp dụng cho sự kiện phục hồi.
-        if event.get("event_type") != TYPE_UP and not event.get("is_ack"):
+        # ACK chỉ có ý nghĩa với sự cố (DOWN), không áp dụng cho sự kiện phục hồi
+        # (kể cả phục hồi SDH ghi riêng là SDH_UP / SDH_SCREEN_UP).
+        if not EventFilter.is_recovery_type(event.get("event_type", "")) and not event.get("is_ack"):
             menu.add_command(label="✅ Xác nhận (ACK)",
                              command=lambda r=row, e=event: self._ack_event(r, e))
             menu.add_separator()
@@ -2302,6 +3002,9 @@ class UIScadaMonitor(ctk.CTkFrame):
             )
             self._audio.sync_active(set(self._active_critical_alerts))
             self._sync_siren_ui()
+        if ev.get("event_type") == TYPE_MONITOR_LOST:
+            # ACK dòng MẤT GIÁM SÁT: ngừng NHẮC LẠI tiếng cho đợt mất này.
+            self._silence_monitor_lost(ev)
         if ev.get("event_type") in (TYPE_SDH_DOWN, TYPE_SDH_STUCK):
             self._vision.ack_all_active()
         # Tô lại màu ACK tại chỗ thay vì rebuild toàn bộ danh sách.
@@ -2363,6 +3066,7 @@ class UIScadaMonitor(ctk.CTkFrame):
             ev["is_ack"] = True  # Persist state in data
         self._active_critical_alerts.clear()
         self._vision.ack_all_active()
+        self._silence_monitor_lost()
         self._kill_all_alerts()
         self._audio.sync_active(set())
         self._sync_siren_ui()
@@ -2388,6 +3092,9 @@ class UIScadaMonitor(ctk.CTkFrame):
         Các sự cố đang tồn tại được ghi nhớ là đã tắt tiếng.
         """
         self._audio.kill_switch()
+        # Kill switch cũng là "tôi đã biết": ngừng nhắc lại tiếng MẤT GIÁM SÁT cho
+        # đợt đang mở (đợt mất sau lại kêu).
+        self._silence_monitor_lost()
         self._sync_siren_ui()
         if self._siren_active:
             # Đối tượng âm thanh không có `siren_active` → vẫn phải tắt chỉ báo còi.
@@ -2538,8 +3245,11 @@ class UIScadaMonitor(ctk.CTkFrame):
 
     # ──────────────────────── SOUND TESTS ─────────────────────
     def _test_siren_sound(self):
+        # KHÔNG dùng `stop_siren` trần: nó là `stop_all_sounds()` và đặt
+        # `_siren_type = None` ⇒ còi của sự cố THẬT đang mở bị tắt mà không ai dựng
+        # lại. `_end_sound_test` tắt còi thử RỒI `sync_active(...)` để còi thật hú lại.
         self._audio.start_siren(TYPE_NODE)
-        self.after(3000, self._audio.stop_siren)
+        self.after(3000, self._end_sound_test)
 
     def _test_beep_sound(self):
         self._audio.beep_warning(TYPE_INTERFACE)
@@ -2554,7 +3264,8 @@ class UIScadaMonitor(ctk.CTkFrame):
             return
         # Gọi trigger cảnh báo Node Down giả lập
         self._audio.trigger(TYPE_NODE, node="SW-TEST-TRAM-ABC")
-        self.after(3000, self._audio.stop_siren)
+        # Như `_test_siren_sound`: hết lượt thử phải TRẢ còi lại cho sự cố thật.
+        self.after(3000, self._end_sound_test)
 
     def _test_alert_sound(self, event_type: str):
         """Nghe thử đúng âm thanh của một loại cảnh báo trong danh sách."""
@@ -2563,6 +3274,10 @@ class UIScadaMonitor(ctk.CTkFrame):
                 self._audio.start_siren(event_type)
                 self.after(3000, self._end_sound_test)
             elif event_type == TYPE_INTERFACE:
+                self._audio.beep_warning(event_type)
+            elif event_type == TYPE_MONITOR_LOST:
+                # Nghe thử tiếng cảnh báo mất giám sát (còi riêng do bộ phát âm
+                # thanh quyết định theo loại này).
                 self._audio.beep_warning(event_type)
             elif event_type == TYPE_UP:
                 self._audio.play_success_chime(event_type)

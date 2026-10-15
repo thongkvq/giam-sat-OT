@@ -12,7 +12,13 @@ import threading
 from datetime import datetime
 from typing import Optional
 
-from filters.event_filter import normalize_node_key
+from filters.event_filter import (
+    TYPE_SDH_SCREEN_UP,
+    TYPE_SDH_UP,
+    TYPE_UP,
+    EventFilter,
+    normalize_node_key,
+)
 
 
 _CSV_HEADERS = [
@@ -113,10 +119,22 @@ class IncidentLogger:
         Ghi một sự cố mới vào CSV.
         Chỉ ghi: {timestamp, node, event_type, acknowledged}.
         KHÔNG ghi IP, port, message theo tiêu chuẩn ATTT.
+
+        Phục hồi SDH được ghi đúng loại riêng SDH_UP / SDH_SCREEN_UP (thay vì
+        NODE_UP chung) để cột LOẠI của nhật ký, file CSV/Excel và câu đọc không
+        lẫn tuyến SDH / màn hình ROI với một trạm mạng. Event đi qua
+        `EventFilter.filter_events` đã mang sẵn loại riêng; phép đổi ở đây là bảo
+        đảm cho nơi gọi thẳng `log_incident` mà không qua bộ lọc.
+        Dòng CSV CŨ ghi NODE_UP vẫn đọc đúng là SDH UP vì
+        `ui_dashboard._incident_from_log_row` phân loại lại theo tên trạm khi nạp.
         """
         try:
             event_type = event.get("event_type", "")
-            is_recovery = event_type == "NODE_UP"
+            if event_type == TYPE_UP:
+                kind = EventFilter.recovery_kind(event)
+                if kind in (TYPE_SDH_UP, TYPE_SDH_SCREEN_UP):
+                    event_type = kind
+            is_recovery = EventFilter.is_recovery_type(event_type)
             row = {
                 "timestamp":    event.get("time", datetime.now().strftime("%d/%m/%Y %H:%M:%S")),
                 "node":         self._sanitize_node(event.get("node", "")),
@@ -190,7 +208,8 @@ class IncidentLogger:
                 ack_time = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
                 updated = 0
                 for row in rows:
-                    if row.get("acknowledged") == "No" and row.get("event_type") != "NODE_UP":
+                    if (row.get("acknowledged") == "No"
+                            and not EventFilter.is_recovery_type(row.get("event_type", ""))):
                         row["acknowledged"] = "Yes"
                         row["ack_time"] = ack_time
                         row["ack_by"] = ack_by
@@ -286,7 +305,8 @@ class IncidentLogger:
         interface_events = [r for r in today_rows if r.get("event_type") == "INTERFACE_DOWN"]
         unacked          = [
             r for r in today_rows
-            if r.get("acknowledged") == "No" and r.get("event_type") != "NODE_UP"
+            if r.get("acknowledged") == "No"
+            and not EventFilter.is_recovery_type(r.get("event_type", ""))
         ]
         return {
             "total":     len(today_rows),

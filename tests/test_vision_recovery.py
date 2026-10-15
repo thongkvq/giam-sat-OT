@@ -4,9 +4,34 @@ from unittest.mock import patch
 from scraper import vision_monitor as vm
 from scraper.vision_monitor import TYPE_SDH_STUCK, TYPE_UP, VisionMonitor
 
+try:
+    import cv2
+    import numpy as np
+    _HAVE_CV2 = True
+except ImportError:      # pragma: no cover - máy không có thư viện
+    _HAVE_CV2 = False
+
 # Một tuyến trong chế độ OpenCV: (cx, cy, x1, y1, x2, y2)
 LINE_A = (300, 200, 100, 100, 500, 300)
 LINE_B = (400, 250, 100, 400, 700, 100)      # cắt chéo qua LINE_A
+LINE_A_SEG = LINE_A[2:]
+LINE_B_SEG = LINE_B[2:]
+
+
+def line_frame(seg, colour=(0, 255, 0, 255), width=1280, height=960):
+    """Khung hình nền nhạt có một tuyến vẽ đúng chỗ `seg` (mặc định màu XANH).
+
+    Từ khi tuyến bị cô lập chỉ được gỡ khi ĐỌC ĐƯỢC nó đã xanh, các test phục hồi
+    của chế độ OpenCV phải đưa vào khung hình thật chứ không chỉ "vắng mặt".
+    """
+    img = np.full((height, width, 4), (215, 190, 190, 255), np.uint8)
+    cv2.line(img, (seg[0], seg[1]), (seg[2], seg[3]), colour, 4, cv2.LINE_AA)
+    return img
+
+
+def blank_frame(width=1280, height=960):
+    """Khung hình trắng trơn: không đọc được màu tuyến (cửa sổ bị che)."""
+    return np.full((height, width, 4), (215, 190, 190, 255), np.uint8)
 
 
 def downs(events):
@@ -22,9 +47,9 @@ class VisionRecoveryTests(unittest.TestCase):
         emitted = []
         return VisionMonitor(on_sdh_event=emitted.extend, **kwargs), emitted
 
-    def scan(self, monitor, clusters, times=1):
+    def scan(self, monitor, clusters, times=1, frame=None):
         for _ in range(times):
-            monitor._process_detection(list(clusters))
+            monitor._process_detection(list(clusters), frame)
 
     # ── Phục hồi chung ───────────────────────────────────────────────────────
 
@@ -89,43 +114,52 @@ class VisionRecoveryTests(unittest.TestCase):
         self.assertEqual(len(downs(emitted)), 1)
         self.assertEqual(len(monitor.tracked_lines()), 1)
 
+    @unittest.skipUnless(_HAVE_CV2, "cần opencv-python")
     def test_recover_then_break_again_alarms_again(self):
+        """Phục hồi của tuyến OpenCV: phải ĐỌC ĐƯỢC tuyến đã xanh (không phải chỉ vắng mặt)."""
         monitor, emitted = self.make()
-        self.scan(monitor, [LINE_A], times=3)
+        green = line_frame(LINE_A_SEG)
+        self.scan(monitor, [LINE_A], times=3, frame=green)
         self.assertEqual(len(downs(emitted)), 1)
 
-        self.scan(monitor, [], times=3)                # phục hồi hẳn
+        # 2 lượt xanh chưa đủ, lượt thứ 3 mới gỡ cô lập
+        self.scan(monitor, [], times=2, frame=green)
+        self.assertEqual(ups(emitted), [])
+        self.scan(monitor, [], frame=green)
         self.assertEqual(len(ups(emitted)), 1)
         self.assertEqual(monitor.tracked_lines(), [])
 
-        self.scan(monitor, [LINE_A], times=2)          # đứt lại
+        self.scan(monitor, [LINE_A], times=2, frame=line_frame(LINE_A_SEG, (0, 0, 255, 255)))   # đứt lại
         self.assertEqual(len(downs(emitted)), 2)
 
     # ── Mất dấu tạm thời không phải là phục hồi ──────────────────────────────
 
     def test_one_or_two_missed_scans_do_not_alarm_again(self):
+        """Mất dấu tạm thời: khung hình không đọc ra màu xanh nên tuyến VẪN bị cô lập."""
         monitor, emitted = self.make()
-        self.scan(monitor, [LINE_A, LINE_B], times=2)
+        self.scan(monitor, [LINE_A, LINE_B], times=2, frame=line_frame(LINE_A_SEG))
         self.assertEqual(len(downs(emitted)), 1)
 
-        self.scan(monitor, [LINE_B], times=2)          # A mất dấu 2 lượt
-        self.scan(monitor, [LINE_A, LINE_B], times=3)
+        self.scan(monitor, [LINE_B], times=2, frame=blank_frame())   # A mất dấu 2 lượt
+        self.scan(monitor, [LINE_A, LINE_B], times=3, frame=line_frame(LINE_A_SEG))
 
         self.assertEqual(len(downs(emitted)), 1)
         self.assertEqual(len(monitor.tracked_lines()), 2)
 
-    def test_line_dropped_after_three_misses_while_other_remains(self):
+    @unittest.skipUnless(_HAVE_CV2, "cần opencv-python")
+    def test_line_dropped_after_three_green_scans_while_other_remains(self):
         monitor, emitted = self.make()
-        self.scan(monitor, [LINE_A, LINE_B], times=2)
+        self.scan(monitor, [LINE_A, LINE_B], times=2, frame=line_frame(LINE_A_SEG))
 
-        self.scan(monitor, [LINE_B], times=3)          # A phục hồi, B còn đứt
+        # A đã xanh trở lại (đọc được 3 lượt liên tiếp) trong khi B còn đứt
+        self.scan(monitor, [LINE_B], times=3, frame=line_frame(LINE_A_SEG))
 
         self.assertEqual(len(monitor.tracked_lines()), 1)
         self.assertEqual(ups(emitted), [])             # chưa hết sự cố SDH
         self.assertEqual(monitor._incident_count, 1)
 
-        self.scan(monitor, [LINE_A, LINE_B], times=2)  # A đứt lại → báo động mới
-        self.assertEqual(len(downs(emitted)), 2)
+        self.scan(monitor, [LINE_A, LINE_B], times=2, frame=line_frame(LINE_A_SEG, (0, 0, 255, 255)))
+        self.assertEqual(len(downs(emitted)), 2)       # A đứt lại → báo động mới
 
     # ── Nhận ra đúng tuyến ───────────────────────────────────────────────────
 

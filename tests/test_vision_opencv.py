@@ -52,7 +52,9 @@ class OpenCvDetectionTests(unittest.TestCase):
                 found = monitor._analyze_opencv(img)
                 self.assertIsNotNone(found)
                 counts.append(len(found))
-                monitor._process_detection(found)
+                # Đưa luôn khung hình đã phân tích: tuyến bị cô lập chỉ được gỡ khi
+                # ĐỌC ĐƯỢC nó đã xanh trở lại (không còn "vắng 3 lượt là phục hồi").
+                monitor._process_detection(found, img)
         downs = [e for e in events if e["event_type"] == "SDH_DOWN"]
         ups = [e for e in events if e["event_type"] == "NODE_UP"]
         return downs, ups, counts
@@ -137,10 +139,16 @@ class OpenCvDetectionTests(unittest.TestCase):
             monitor._log_dir = tempfile.mkdtemp()
             for _ in range(20):
                 monitor._process_detection(monitor._analyze_opencv(frame(LINES, "A", thick=10)))
-        images = [f for f in os.listdir(monitor._log_dir) if f.startswith("incident_")]
+        # Mỗi báo động lưu 2 ảnh: bản có đánh dấu (incident_<t>.png) và bản RAW
+        # (incident_<t>_raw.png) — bản đánh dấu vẽ đè lên tuyến nên không đọc lại được màu.
+        images = sorted(f for f in os.listdir(monitor._log_dir) if f.startswith("incident_"))
+        raw = [f for f in images if f.endswith("_raw.png")]
+        marked = [f for f in images if not f.endswith("_raw.png")]
         self.assertEqual(len([e for e in events if e["event_type"] == "SDH_DOWN"]), 1)
         self.assertEqual(len(monitor.tracked_lines()), 1)
-        self.assertEqual(len(images), 1)
+        self.assertEqual((len(marked), len(raw)), (1, 1))
+        stamps = {f[len("incident_"):].removesuffix("_raw.png").removesuffix(".png") for f in images}
+        self.assertEqual(len(stamps), 1)          # hai ảnh của cùng một sự cố
 
 
 if __name__ == "__main__":

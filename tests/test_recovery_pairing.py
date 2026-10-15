@@ -47,6 +47,7 @@ from filters.event_filter import (  # noqa: E402
     normalize_station_name,
 )
 from storage.incident_logger import IncidentLogger  # noqa: E402
+from filters.incident_tracker import IncidentTracker  # noqa: E402
 from ui_dashboard import UIScadaMonitor, _FILTER_ALL  # noqa: E402
 
 STATION = "TC1-DTP-SW1.spc-scada.com"
@@ -102,6 +103,7 @@ def make_ui(tmpdir):
     ui._siren_active = False
     ui._incidents = []
     ui._display_filter = _FILTER_ALL
+    ui._incident_tracker = IncidentTracker()
     ui._logger = IncidentLogger(csv_path=os.path.join(tmpdir, "scada_incidents.csv"))
     ui.after = lambda _delay, _callback: "remove-job"
     ui.after_cancel = lambda _job: None

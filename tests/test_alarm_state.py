@@ -1,7 +1,44 @@
+import sys
+import types
 import unittest
 
-from filters.event_filter import TYPE_INTERFACE, TYPE_NODE, TYPE_UP
-from ui_dashboard import UIScadaMonitor
+
+def _ensure_gui_modules():
+    """Máy chạy test không có tkinter/customtkinter: cắm stub tối thiểu để import
+    được ui_dashboard (chỉ dùng cho lớp UIScadaMonitor, không vẽ gì)."""
+    class _Dummy:
+        def __init__(self, *a, **k):
+            pass
+
+        def __call__(self, *a, **k):
+            return _Dummy()
+
+        def __getattr__(self, name):
+            return _Dummy
+
+    def _stub(name):
+        mod = types.ModuleType(name)
+        mod.__path__ = []
+        mod.__getattr__ = lambda attr: _Dummy
+        return mod
+
+    for name in ("tkinter", "tkinter.messagebox", "tkinter.font", "customtkinter"):
+        try:
+            __import__(name)
+        except Exception:
+            sys.modules.setdefault(name, _stub(name))
+
+
+_ensure_gui_modules()
+
+from filters.event_filter import TYPE_INTERFACE, TYPE_NODE, TYPE_UP  # noqa: E402
+from ui_dashboard import UIScadaMonitor  # noqa: E402
+
+# Câu cổng KHÔNG có phần mô tả điểm cuối (" · <điểm cuối>") nên mục tiêu hiển thị
+# là NGUYÊN DÒNG, không cắt.
+GI01_DOWN = "Interface Gi0/1 on Node CORE-01 is Down"
+GI01_UP = "Interface Gi0/1 on Node CORE-01 is Up"
+GI02_DOWN = "Interface Gi0/2 on Node CORE-01 is Down"
 
 
 class FakeAudio:
@@ -122,12 +159,12 @@ class AlarmStateTests(unittest.TestCase):
         first_down = {
             "node": "CORE-01",
             "event_type": TYPE_INTERFACE,
-            "message": "Interface Gi0/1 on Node CORE-01 is Down",
+            "message": GI01_DOWN,
         }
         second_down = {
             "node": "CORE-01",
             "event_type": TYPE_INTERFACE,
-            "message": "Interface Gi0/2 on Node CORE-01 is Down",
+            "message": GI02_DOWN,
         }
         ui._upsert_pinned_event(first_down)
         ui._upsert_pinned_event(second_down)
@@ -137,17 +174,18 @@ class AlarmStateTests(unittest.TestCase):
             {
                 "node": "CORE-01",
                 "event_type": TYPE_UP,
-                "message": "Interface Gi0/1 on Node CORE-01 is Up",
+                "message": GI01_UP,
             }
         )
 
+        # Dòng hiển thị của mục ghim đã phục hồi đi theo chính event PHỤC HỒI.
         statuses = {entry["display_target"]: entry["status"] for entry in ui._pinned_incidents.values()}
-        self.assertEqual(statuses["CORE-01 / Gi0/1"], "recovered")
-        self.assertEqual(statuses["CORE-01 / Gi0/2"], "down")
+        self.assertEqual(statuses[GI01_UP], "recovered")
+        self.assertEqual(statuses[GI02_DOWN], "down")
 
         deleted_key = next(
             key for key, entry in ui._pinned_incidents.items()
-            if entry["display_target"] == "CORE-01 / Gi0/2"
+            if entry["display_target"] == GI02_DOWN
         )
         ui._pinned_remove_jobs[deleted_key] = "remove-job"
         cancelled = []
