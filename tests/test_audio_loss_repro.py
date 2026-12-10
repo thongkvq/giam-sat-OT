@@ -255,24 +255,33 @@ class TimeMarkerSwallowsRealEventsTests(unittest.TestCase):
     """
 
     def test_repeated_down_of_a_station_is_swallowed_when_the_time_marker_is_in_the_future(self):
-        """Hai lần rớt THẬT của cùng trạm, cách nhau 60 giây.
+        """Hai lần rớt THẬT của cùng trạm, có câu Up ở giữa (Down → Up → Down, 60 giây).
 
-        ĐỐI CHỨNG: mốc giờ bình thường ⇒ cả hai lần rớt đều được phát.
+        ĐỐI CHỨNG: mốc giờ bình thường ⇒ cả ba hàng đều được phát.
         TÁI HIỆN: warm-up có một hàng `9/11/2026 7:11 AM` (nghĩa thật 11/09, nhưng
-        bị hiểu thành 09/11 ⇒ TƯƠNG LAI ~25 ngày) ⇒ lần rớt thứ hai bị
-        `_looks_like_stale_replay` bỏ vì nó "cũ hơn mốc mới nhất" quá 10 phút mà lại
-        có "bản sinh đôi" cùng node+câu cách đúng 60 giây (≤ 2 phút).
+        bị hiểu thành 09/11 ⇒ TƯƠNG LAI ~25 ngày) ⇒ mốc giờ vọt lên tương lai; chuỗi
+        Down → Up → Down lại vẫn phải được phát ĐỦ, không hàng nào bị quy tắc chống
+        phát lại nuốt mất.
+
+        Kỳ vọng đã đổi ở task-33: câu Up được thêm vào giữa hai lần Down. Quy tắc mới
+        của scraper (`_NODE_DOWN_DUPLICATE_WINDOW_MINUTES`) gộp lần Down thứ hai với
+        lần đầu khi CÙNG node, lệch ≤ 5 phút và KHÔNG có Up ở giữa — đúng quy tắc
+        "một node đang Down không thể Down lại khi chưa có Up". Có Up ở giữa thì lần
+        Down sau là rớt lại THẬT và phải luôn được báo, nên test này giữ đúng hình
+        dạng đó thay vì khẳng định hành vi cũ (hai Down liền nhau không Up vẫn phát).
         """
         stamp, misread = future_ambiguous_stamp()
         self.assertIsNotNone(stamp, "không dựng được hàng ngày/tháng mơ hồ cho hôm nay")
         now = datetime.now()
         first = iso(now)
+        recovered = iso(now + timedelta(seconds=30))
         second = iso(now + timedelta(seconds=60))
 
-        # ── ĐỐI CHỨNG: mốc giờ đúng ⇒ hai lần rớt thật đều được phát ──
+        # ── ĐỐI CHỨNG: mốc giờ đúng ⇒ Down, Up, Down lại đều được phát ──
         ok = ScraperHarness()
         ok.poll([down_row(OTHER, iso(now - timedelta(minutes=15)))])
         self.assertEqual([ev["time"] for ev in ok.poll([down_row(FLAP, first)])], [first])
+        self.assertEqual([ev["time"] for ev in ok.poll([up_row(FLAP, recovered)])], [recovered])
         self.assertEqual([ev["time"] for ev in ok.poll([down_row(FLAP, second)])], [second])
         self.assertEqual(ok.replay_skips, [])
 
@@ -285,6 +294,7 @@ class TimeMarkerSwallowsRealEventsTests(unittest.TestCase):
         )
         self.assertEqual(h.scraper._latest_event_time, misread)
         self.assertEqual([ev["time"] for ev in h.poll([down_row(FLAP, first)])], [first])
+        self.assertEqual([ev["time"] for ev in h.poll([up_row(FLAP, recovered)])], [recovered])
 
         batch = h.poll([down_row(FLAP, second)])
         self.assertEqual(

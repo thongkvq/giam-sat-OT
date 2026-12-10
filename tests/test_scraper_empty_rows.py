@@ -111,8 +111,10 @@ class EmptyRowStatusTests(unittest.TestCase):
         self.assertEqual(self.statuses.count(EMPTY_ALERT), 1)
         self.assertEqual(len(self.alert_logs), 1)
 
-        # Đọc lại được hàng: trạng thái 🟢 và một dòng log.
-        batch = self.poll([row("10/13/2026 5:05 PM")])
+        # Đọc lại được hàng: trạng thái 🟢 và một dòng log. Mốc 5:06 PM (không phải
+        # 5:05) để hàng còn là sự cố MỚI: quy tắc gộp bản trùng NODE_DOWN của scraper
+        # (task-33) gộp lần Down thứ hai cùng node trong vòng 5 phút khi chưa có Up.
+        batch = self.poll([row("10/13/2026 5:06 PM")])
         self.assertEqual(len(batch), 1)
         self.assertEqual(self.statuses[-1], "🟢 Đã kết nối SolarWinds")
         self.assertEqual(len(self.recover_logs), 1)

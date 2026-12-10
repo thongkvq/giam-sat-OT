@@ -63,6 +63,22 @@ _MARKER_PULLED_BACK_LOG_PREFIX = "Mốc giờ đáng tin đang ở tương lai, 
 _MAX_SEEN_EVENT_TIMES = _MAX_FINGERPRINTS
 _MAX_TIMES_PER_EVENT_KEY = 8          # mỗi node+câu chỉ giữ vài mốc gần nhất
 
+# ── Một node đang Down KHÔNG thể Down lại khi chưa có Up ──────────────────────
+# Trang Events in LẠI cùng một sự cố NODE_DOWN với phút lệch 1 (làm tròn giây /
+# trang tải lại); dấu vân tay có chứa giờ nên bản in lại thành "event mới" ⇒ nhật ký
+# hai hàng, hai lần chuông, bộ đếm tăng hai. Quy tắc nghiệp vụ: hàng NODE_DOWN thứ
+# hai của CÙNG node, MUỘN HƠN hàng trước không quá ngần này (so theo GIỜ TRÊN HÀNG
+# sự kiện) mà giữa hai hàng KHÔNG có NODE_UP của node đó, là bản trùng của cùng sự cố
+# ⇒ gộp, không báo. Quá ngần này mà vẫn chưa thấy Up ⇒ vẫn là sự cố MỚI (phòng câu Up
+# bị mất — xem task-30/31/32). Có NODE_UP ở giữa ⇒ lần Down sau là rớt lại THẬT, luôn
+# báo dù cách bao lâu.
+_NODE_DOWN_DUPLICATE_WINDOW_MINUTES = 5
+_NODE_DOWN_DUPLICATE_LOG_PREFIX = (
+    "Gộp bản trùng NODE_DOWN của node đang Down (chưa có Up):"
+)
+# Bộ nhớ trạng thái "node đang Down" có cùng kiểu giới hạn với _MAX_FINGERPRINTS.
+_MAX_NODE_DOWN_STATES = _MAX_FINGERPRINTS
+
 # Số lượt quét trống liên tiếp tối đa trong lúc warm-up trước khi coi trang là trống thật
 _MAX_EMPTY_WARMUPS = 3
 
@@ -373,6 +389,10 @@ class SolarWindsScraper:
         # Chuỗi giờ tương lai đã ghi log (mỗi chuỗi một lần/phiên — chống spam log).
         self._future_marker_logged: set = set()
         self._future_marker_log_order = deque()
+        # node (đã chuẩn hoá) → giờ TRÊN HÀNG của NODE_DOWN gần nhất còn "đang Down"
+        # (chưa có NODE_UP). Dùng để gộp bản in lại NODE_DOWN lệch phút — xem
+        # `_NODE_DOWN_DUPLICATE_WINDOW_MINUTES`.
+        self._node_down_since: dict = {}
         self._consecutive_errors = 0
         self._is_first_poll = True   # Lần poll đầu chỉ warm-up, không emit events
         self._browser_tmpdir: Optional[str] = None   # Ephemeral browser temp dir
@@ -446,6 +466,9 @@ class SolarWindsScraper:
         self._prev_latest_event_time = None
         self._future_marker_logged.clear()
         self._future_marker_log_order.clear()
+        # Trạng thái "node đang Down" có cùng vòng đời PHIÊN với chỉ mục phụ: mở
+        # phiên mới thì node phải được xét lại từ đầu (warm-up sẽ nạp lại từ trang).
+        self._node_down_since.clear()
         _clear_time_reference()           # mốc giờ của phiên trước không dùng lại
         self._pending_events.clear()
         self._pending_event_ids.clear()
@@ -1359,6 +1382,17 @@ class SolarWindsScraper:
                 self._remember_event_time(ev)   # lập chỉ mục phụ ngay từ warm-up
                 new_events.append(ev)
 
+        # Nạp trạng thái "node đang Down" từ chính các hàng vừa lập chỉ mục. Cần thiết
+        # để bản in lại NODE_DOWN ngay sau khi mở app vẫn bị gộp: warm-up không phát
+        # gì, nhưng nó cho biết node nào ĐANG Down trên trang.
+        # HAI lượt (Down trước, Up sau) để kết quả không phụ thuộc thứ tự trang khi
+        # một hàng không đọc được giờ (lúc đó `_order_oldest_first` giữ nguyên thứ tự
+        # trang): mốc Down = mốc MUỘN NHẤT, câu Up chỉ mở khoá khi nó không cũ hơn mốc.
+        for ev in new_events:
+            self._is_duplicate_node_down(ev)
+        for ev in new_events:
+            self._note_node_recovery(ev)
+
         return new_events
 
     # ─── Chống phát lại event cũ (lệch phút) ─────────────────────────────────
@@ -1474,6 +1508,80 @@ class SolarWindsScraper:
                 pass  # mốc đã bị cắt theo _MAX_TIMES_PER_EVENT_KEY
             if not stale_marks:
                 self._seen_event_times.pop(stale_key, None)
+
+    # ─── Một node đang Down không thể Down lại khi chưa có Up ────────────────
+
+    @staticmethod
+    def _node_state_key(event: dict) -> str:
+        """Khoá trạng thái "node đang Down": tên trạm đã chuẩn hoá."""
+        import filters.event_filter as ef
+        return ef.EventFilter.normalize_node_key(event.get("node", "") or "")
+
+    def _note_node_recovery(self, event: dict):
+        """Mở khoá "node đang Down" khi chính NODE của trạm đó báo phục hồi.
+
+        CHỈ `NODE_UP` của trạm (câu "is Up." / "is responding again"): câu Up của một
+        CỔNG cũng mang `event_type` NODE_UP nên phải phân biệt bằng `recovery_kind`.
+        Câu Up cũ hơn mốc Down đang nhớ (bản in lại) không mở khoá — nếu không, một
+        câu Up cũ hiện lại sẽ làm lần Down in lại kế tiếp bị coi là sự cố mới.
+        """
+        import filters.event_filter as ef
+        if (event.get("event_type") or "").strip() != ef.TYPE_UP:
+            return
+        if ef.EventFilter.recovery_kind(event) != ef.TYPE_UP:
+            return
+        key = self._node_state_key(event)
+        if not key:
+            return
+        previous = self._node_down_since.get(key)
+        if previous is None:
+            return
+        when = _parse_event_time(event.get("time", ""))
+        if when is None or when >= previous:
+            self._node_down_since.pop(key, None)
+
+    def _is_duplicate_node_down(self, event: dict) -> bool:
+        """True khi hàng NODE_DOWN là bản TRÙNG của sự cố "node đang Down".
+
+        Đủ cả ba: đúng loại sự cố TRẠM (NODE_DOWN), MUỘN HƠN mốc NODE_DOWN gần nhất
+        của cùng node không quá `_NODE_DOWN_DUPLICATE_WINDOW_MINUTES`, và giữa hai
+        hàng KHÔNG có NODE_UP của node đó (mốc chỉ bị xoá bởi `_note_node_recovery`).
+
+        Không áp cho INTERFACE_DOWN: chưa có bằng chứng cổng bị nhân đôi kiểu này
+        (log/fixture thật), và Down của MỘT CỔNG không nói gì về trạng thái node.
+        Không đọc được giờ, tên node rỗng, hàng CŨ HƠN hoặc BẰNG ĐÚNG mốc (giờ trùng —
+        hàng in lại lúc này do `occurrence` xử lý) ⇒ False: khi không chắc thì PHÁT.
+
+        Gọi trên hàng đã nhận là event mới (theo thứ tự cũ → mới) nên mốc luôn được
+        cập nhật đúng thứ tự thời gian. Hàng bị gộp KHÔNG làm mới mốc: quá 5 phút kể
+        từ lần Down ĐÃ BÁO mà chưa có Up thì lần sau vẫn là sự cố MỚI.
+        """
+        import filters.event_filter as ef
+        if (event.get("event_type") or "").strip() != ef.TYPE_NODE:
+            return False
+        when = _parse_event_time(event.get("time", ""))
+        if when is None:
+            return False
+        key = self._node_state_key(event)
+        if not key:
+            return False
+        previous = self._node_down_since.get(key)
+        window = timedelta(minutes=_NODE_DOWN_DUPLICATE_WINDOW_MINUTES)
+        if previous is not None and timedelta(0) < (when - previous) <= window:
+            return True
+        if previous is None or when > previous:
+            self._node_down_since[key] = when
+            self._evict_node_down_states()
+        return False
+
+    def _evict_node_down_states(self):
+        """Bỏ node cũ nhất khi bộ nhớ trạng thái vượt ngưỡng (như `_remember_fingerprint`)."""
+        overflow = len(self._node_down_since) - _MAX_NODE_DOWN_STATES
+        if overflow <= 0:
+            return
+        oldest = sorted(self._node_down_since.items(), key=lambda item: item[1])[:overflow]
+        for key, _when in oldest:
+            self._node_down_since.pop(key, None)
 
     def _looks_like_stale_replay(self, event: dict) -> bool:
         """True khi hàng PHỤC HỒI là bản in LẠI của một event đã thấy, chỉ lệch phút.
@@ -1595,8 +1703,23 @@ class SolarWindsScraper:
         # Trang SolarWinds xếp mới nhất lên đầu, nhưng phải xử lý cũ trước mới sau
         # (Down rồi Up trong cùng lượt quét không được đảo ngược thứ tự).
         for event in self._order_oldest_first(events):
+            # NODE_UP của trạm mở khoá "node đang Down". Xét TRƯỚC mọi quyết định bỏ
+            # event: một câu Up THẬT bị quy tắc cũ hiện lại bỏ qua thì vẫn phải mở
+            # khoá, nếu không lần Down tiếp theo trong 5 phút bị gộp oan và MẤT TIẾNG.
+            self._note_node_recovery(event)
             fingerprint = self._event_fingerprint(event)
             if fingerprint in self._last_event_ids or fingerprint in self._pending_event_ids:
+                continue
+            if self._is_duplicate_node_down(event):
+                # Nhớ luôn dấu vân tay: lượt sau hàng này bị chặn từ vòng lọc trùng nên
+                # chỉ có ĐÚNG MỘT dòng log, không nhân bản chẩn đoán mỗi lượt quét.
+                self._remember_fingerprint(fingerprint)
+                self._session_log(
+                    f"{_NODE_DOWN_DUPLICATE_LOG_PREFIX} {event.get('time','')} "
+                    f"{event.get('node','')} — node đang Down, chưa có Up trong "
+                    f"{_NODE_DOWN_DUPLICATE_WINDOW_MINUTES} phút "
+                    f"{str(event.get('message',''))[:60]}"
+                )
                 continue
             if self._looks_like_stale_replay(event):
                 # Nhớ luôn dấu vân tay: lượt sau event này bị chặn từ vòng lọc trùng,
